@@ -6,6 +6,7 @@ const http = require("http");
 try { require("./config"); } catch (e) { if (e.code !== "MODULE_NOT_FOUND") throw e; }
 try { require("./devpatch").attach(http); } catch (e) { console.error("[DEVPATCH] not loaded: " + e.message); }
 const zlib = require("zlib");
+const crypto = require("crypto");
 const WebSocket = require("ws");
 const { createSettings } = require("./settings");
 
@@ -443,18 +444,32 @@ function connectLiveWs(isReconnect) {
 }
 
 // ── settings & /control handler ──
-const settings = createSettings({ log });
+const settings = createSettings({ log, pairs: ALL_PAIRS });
 const STATIC_SCHEMA = settings.getSchema();
-const BOT = require("./botsettings");
+
+// POST /control is protected by ADMIN_KEY (header x-admin-key). If ADMIN_KEY is not set the endpoint stays open.
+const ADMIN_KEY = String(process.env.ADMIN_KEY || "");
+let authFails = [];
+function adminOk(req) {
+  if (!ADMIN_KEY) return { ok: true };
+  const now = Date.now();
+  authFails = authFails.filter(t => now - t < 60000);
+  if (authFails.length >= 20) return { ok: false, code: 429, error: "Too many wrong keys, wait a minute" };
+  const got = Buffer.from(String(req.headers["x-admin-key"] || ""));
+  const want = Buffer.from(ADMIN_KEY);
+  if (got.length === want.length && crypto.timingSafeEqual(got, want)) return { ok: true };
+  authFails.push(now);
+  return { ok: false, code: 401, error: "Admin key required" };
+}
 
 async function handleControl(body) {
   const action = body && body.action;
-  if (action === "set_amount") return trader.setStake(body.amount);
+  if (action === "set_amount") return await settings.apply({ stake: body.amount }, { source: "control" });
   if (action === "set_settings") {
     const patch = (body.patch && typeof body.patch === "object") ? body.patch : ((body.settings && typeof body.settings === "object") ? body.settings : body);
     return await settings.apply(patch, { source: "control" });
   }
-  if (action === "reset_settings") return await settings.apply(BOT.scan, { source: "reset" });
+  if (action === "reset_settings") return await settings.reset({ source: "control" });
   if (action === "rescan") return { ok: true };
   return { ok: false, error: "Unknown action" };
 }
@@ -689,6 +704,8 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "POST" && pathname === "/control") {
     try {
+      const auth = adminOk(req);
+      if (!auth.ok) { sendJson(res, auth.code, { ok: false, error: auth.error, auth: true }); return; }
       const body = await readJsonBody(req);
       sendJson(res, 200, await handleControl(body));
     } catch (e) {
@@ -899,8 +916,9 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 server.listen(PORT, async () => {
   log("START", `WallSpectrum synthetic server on port ${PORT}, activeDayEpoch ${activeDayEpoch}, ${ALL_PAIRS.length} pairs`);
   await settings.load();
-  const applied = await settings.apply(BOT.scan, { persist: false, source: "botsettings" });
-  if (!applied.ok) log("SETTINGS", "botsettings.js rejected: " + applied.error);
+  if (settings.persistence() === "firebase") log("SETTINGS", "settings are saved to Firebase and survive restarts and redeploys");
+  else log("SETTINGS", "WARNING storage=" + settings.persistence() + ": set SETTINGS_FB_URL (Firebase) so settings survive Render restarts and redeploys");
+  if (!ADMIN_KEY) log("SETTINGS", "WARNING ADMIN_KEY not set: anyone with the URL can change settings");
   trader.start();
   connectLiveWs(false);
   runBackfill("startup", null);
