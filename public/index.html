@@ -80,8 +80,13 @@ tr:not(.highlight-gem):not(.blankRow)>td[colspan]{border-radius:var(--tb-r);back
 .atpHead{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 4px;}
 .atpNav{flex:0 0 auto;width:32px;height:20px;border:1px solid var(--ln);border-radius:6px;background:var(--surf);color:#FFFFFF;font:700 10px 'Roboto Mono',monospace;cursor:pointer;outline:none;}
 .atpNav:disabled{opacity:.3;cursor:default;}
-#atDay{display:none;position:absolute;top:5px;bottom:40px;left:50%;transform:translateX(-50%);z-index:40;width:min(440px,calc(100% - 10px));flex-direction:column;gap:2px;padding:3px;background:var(--surf2);border:var(--bw) solid var(--elev);border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.6);font-size:10px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;}
+#atDay,#atPairs{display:none;position:absolute;top:5px;bottom:40px;left:50%;transform:translateX(-50%);z-index:40;width:min(440px,calc(100% - 10px));flex-direction:column;gap:2px;padding:3px;background:var(--surf2);border:var(--bw) solid var(--elev);border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.6);font-size:10px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;}
 #tradePill>.ucDay{flex:0 0 80px;width:80px;min-width:80px;}
+.atpPairs{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px;overflow-y:auto;align-content:start;scrollbar-width:none;}
+.atpPairs::-webkit-scrollbar{display:none;}
+.atpPairs label{cursor:pointer;align-items:center;background:var(--surf);border-radius:6px;padding:7px 8px;}
+.atpPairs input{width:14px;height:14px;accent-color:#026FD3;cursor:pointer;}
+.atpNav.wide{width:auto;padding:0 8px;}
 #atLive{position:absolute;top:62px;left:12px;z-index:20;display:flex;flex-direction:column;gap:4px;pointer-events:none;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;}
 .atlRow{display:grid;grid-template-columns:50px 68px 54px 52px 50px;gap:8px;padding:4px 10px;background:rgba(20,26,35,.92);border:1px solid;border-radius:8px;}
 @media(max-width:760px){
@@ -244,12 +249,20 @@ b.parentElement.scrollTop = b.parentElement.scrollHeight;
 async function srvControl(payload) {
 var rp = document.getElementById("rangePill");
 try {
-var r = await fetch(TICK_SERVER + "/control", {
-method: "POST",
-headers: { "Content-Type": "application/json" },
-body: JSON.stringify(payload)
-});
-var j = await r.json();
+var r = null, j = null;
+for (var tryN = 0; tryN < 2; tryN++) {
+var hd = { "Content-Type": "application/json" }, ak = "";
+try { ak = localStorage.getItem("wsAdminKey") || ""; } catch (e0) {}
+if (ak) hd["x-admin-key"] = ak;
+r = await fetch(TICK_SERVER + "/control", { method: "POST", headers: hd, body: JSON.stringify(payload) });
+j = await r.json();
+if (r.status !== 401) break;
+try { localStorage.removeItem("wsAdminKey"); } catch (e1) {}
+if (tryN === 1) break;
+var nk = window.prompt("Admin key (ADMIN_KEY on the server)");
+if (!nk || !nk.trim()) break;
+try { localStorage.setItem("wsAdminKey", nk.trim()); } catch (e2) {}
+}
 if (rp) {
 rp.style.borderColor = j.ok ? PAL.up : PAL.dn;
 setTimeout(function () { rp.style.borderColor = ""; }, 900);
@@ -1625,7 +1638,7 @@ pd.head.appendChild(ps);
 }
 var ms = document.createElement("style");
 ms.id = "mergeBarCtlIn";
-ms.textContent = "#rangePill{align-self:stretch!important;width:100%!important;border:0!important;border-radius:12px!important;}#tradePill,#tradePill>*{height:30px!important;}";
+ms.textContent = "#rangePill{align-self:stretch!important;width:100%!important;box-sizing:border-box!important;padding-right:calc(clamp(180px,26vw,320px) + 5px)!important;border:0!important;border-radius:12px!important;}#tradePill,#tradePill>*{height:30px!important;}";
 document.head.appendChild(ms);
 var yi = function () {
 try {
@@ -1642,9 +1655,9 @@ setInterval(yi, 700);
 })();
 (function () {
 var _ucSig = "", _ucErrKey = null, _ucErrTimer = null, _ucHold = null, _ucDrag = null, _ucSuppressClickUntil = 0;
-var _ucOrderKey = "wsUnifiedBarOrderV2";
-var _ucDefaultOrder = ["minC", "maxC", "scanInt", "ssMin", "r0Only", "amt", "day", "bal", "log"];
-var _ucAllowed = { minC: 1, maxC: 1, scanInt: 1, ssMin: 1, r0Only: 1, amt: 1, day: 1, bal: 1, log: 1 };
+var _ucOrderKey = "wsUnifiedBarOrderV3";
+var _ucDefaultOrder = ["minC", "maxC", "scanInt", "ssMin", "r0Only", "auto", "pairs", "amt", "maxLoss", "minDur", "sigAge", "day", "bal", "log"];
+var _ucAllowed = { minC: 1, maxC: 1, scanInt: 1, ssMin: 1, r0Only: 1, auto: 1, pairs: 1, amt: 1, maxLoss: 1, minDur: 1, sigAge: 1, day: 1, bal: 1, log: 1 };
 var _ucSessFallback = [
 { value: 10, label: "10m" }, { value: 15, label: "15m" }, { value: 20, label: "20m" },
 { value: 30, label: "30m" }, { value: 60, label: "1h" }, { value: 120, label: "2h" },
@@ -1663,6 +1676,12 @@ return _ucDefaultOrder.slice();
 }
 var _ucOrder = _ucLoadOrder();
 function _ucSaveOrder() { try { localStorage.setItem(_ucOrderKey, JSON.stringify(_ucOrder)); } catch (e) {} }
+function _ucStake() {
+var s = srvState.settings && srvState.settings.stake;
+if (s !== undefined && s !== null && isFinite(+s)) return +s;
+return window._atAmt ? window._atAmt() : 1;
+}
+function _ucNum(v) { return String(+(+v).toFixed(2)); }
 function _ucFlashErr(key) {
 _ucErrKey = key; clearTimeout(_ucErrTimer); _ucSig = ""; _ucRender();
 _ucErrTimer = setTimeout(function () { if (_ucErrKey === key) { _ucErrKey = null; _ucSig = ""; _ucRender(); } }, 900);
@@ -1677,8 +1696,8 @@ if (rng) return { minC: +rng[1], maxC: +rng[2] };
 if (/^\d+$/.test(cleanC)) { var cp = {}; cp[key] = +cleanC; return cp; }
 return null;
 }
-var n = Number(s.replace(/[sS]+$/, "").trim());
-if (!Number.isFinite(n)) return null;
+var n = Number(s.replace(/\$/g, "").replace(/[sS]+$/, "").trim());
+if (!s || !Number.isFinite(n)) return null;
 var patch = {}; patch[key] = n; return patch;
 }
 function _ucRestoreBtn(node, txt, attrName, attrVal) {
@@ -1716,7 +1735,7 @@ else _ucRender();
 }
 function _ucStartInline(btn, key) {
 if (!btn || !btn.parentNode) return;
-var initVal = key === "amt" ? String(window._atAmt ? window._atAmt() : 1) : String(_lpSettingVal(key) == null ? "" : _lpSettingVal(key));
+var initVal = key === "amt" ? String(_ucStake()) : String(_lpSettingVal(key) == null ? "" : _lpSettingVal(key));
 var inp = document.createElement("input");
 inp.type = "text"; inp.className = "ucIn"; inp.value = initVal; inp.title = btn.title || "";
 inp.setAttribute("autocomplete", "off"); inp.setAttribute("spellcheck", "false"); inp.setAttribute("inputmode", "decimal");
@@ -1799,6 +1818,7 @@ if (btn.className !== wantCls) btn.className = wantCls;
 function _ucRender() {
 var pillEl = document.getElementById("tradePill");
 if (!pillEl) return;
+_ucPairsRender();
 var sc = srvState.scan || {}, logInfo = _ucSyncStat();
 if (_ucHold || _ucDrag || _ucHasActiveEdit(pillEl)) {
 _ucApplyLogBtn(document.getElementById("logBtn"), logInfo);
@@ -1811,7 +1831,13 @@ var ssMin = Number(_lpSettingVal("ssMin"));
 if (!Number.isFinite(ssMin)) ssMin = (sc.ssMin !== undefined && sc.ssMin !== null) ? +sc.ssMin : 1440;
 var r0On = (sc.r0Only !== undefined && sc.r0Only !== null) ? !!sc.r0Only : !!_lpSettingVal("r0Only");
 var bl = window._atBal ? window._atBal() : "BAL";
-var amtV = window._atAmt ? window._atAmt() : 1;
+var amtV = _ucStake();
+var autoOn = !!_lpSettingVal("autoTrade");
+var maxLoss = Number(_lpSettingVal("maxLoss")) || 0;
+var minDur = Number(_lpSettingVal("minDuration")) || 0;
+var sigAge = Number(_lpSettingVal("signalMaxAge")) || 0;
+var pairsArr = _lpSettingVal("pairs");
+if (!Array.isArray(pairsArr)) pairsArr = [];
 var dayP = window._atDayPnl ? window._atDayPnl() : 0;
 var dayTxt = (dayP > 0 ? "+" : "") + dayP.toFixed(2) + " $";
 var dayColor = dayP > 0 ? "var(--sig-up)" : (dayP < 0 ? "var(--sig-dn)" : "#FFFFFF");
@@ -1822,12 +1848,17 @@ scanInt: '<button type="button" class="ucBtn' + (_ucErrKey === "scanInt" ? " ucE
 ssMin: '<button type="button" class="ucBtn' + (_ucErrKey === "ssMin" ? " ucErr" : "") + '" data-uc-id="ssMin" data-uc-sel="ssMin" title="Click: Select Session | Hold: Move">' + _esc(_ssLbl(ssMin)) + '</button>',
 r0Only: '<button type="button" class="ucBtn' + (r0On ? " on" : "") + '" data-uc-id="r0Only" data-uc-bool="r0Only" title="Click: Toggle R0 | Hold: Move">R0</button>',
 amt: '<button type="button" class="ucBtn' + (_ucErrKey === "amt" ? " ucErr" : "") + '" data-uc-id="amt" data-uc-key="amt" title="Click: Edit Trade Amount | Hold: Move">' + Number(amtV).toFixed(2) + ' $</button>',
+auto: '<button type="button" class="ucBtn' + (autoOn ? " on" : "") + '" data-uc-id="auto" data-uc-bool="autoTrade" title="Click: Auto Trade ' + (autoOn ? "ON (click to turn OFF)" : "OFF (click to turn ON)") + ' | Hold: Move">AUTO</button>',
+pairs: '<button type="button" class="ucBtn" data-uc-id="pairs" data-uc-act="pairs" title="Click: Choose Trade Pairs (' + _esc(pairsArr.join(", ")) + ') | Hold: Move">P' + pairsArr.length + '</button>',
+maxLoss: '<button type="button" class="ucBtn' + (_ucErrKey === "maxLoss" ? " ucErr" : "") + '" data-uc-id="maxLoss" data-uc-key="maxLoss" title="Click: Edit Daily Loss Limit, 0 = no limit | Hold: Move">' + (maxLoss > 0 ? "L" + _ucNum(maxLoss) + "$" : "L OFF") + '</button>',
+minDur: '<button type="button" class="ucBtn' + (_ucErrKey === "minDuration" ? " ucErr" : "") + '" data-uc-id="minDur" data-uc-key="minDuration" title="Click: Edit Min Trade Duration (seconds left) | Hold: Move">D' + minDur + 's</button>',
+sigAge: '<button type="button" class="ucBtn' + (_ucErrKey === "signalMaxAge" ? " ucErr" : "") + '" data-uc-id="sigAge" data-uc-key="signalMaxAge" title="Click: Edit Signal Max Age (seconds) | Hold: Move">A' + sigAge + 's</button>',
 day: '<button type="button" class="ucBtn ucDay" data-uc-id="day" data-uc-act="day" style="color:' + dayColor + '" title="Click: Full Day Breakdown | Hold: Move">' + dayTxt + '</button>',
 bal: '<button type="button" class="ucBtn" data-uc-id="bal" data-uc-act="bal" title="Click: Deriv Balance | Hold: Move">' + _esc(bl) + '</button>',
 log: '<button type="button" id="logBtn" class="ucBtn ' + logInfo.cls + '" data-uc-id="log" data-uc-act="log" title="' + _esc(logInfo.title) + '">' + _esc(logInfo.txt) + '</button>'
 };
 var ordered = _ucOrderedIds();
-var structSig = ordered.join(",") + "|" + minC + "|" + maxC + "|" + scanInt + "|" + ssMin + "|" + (r0On ? 1 : 0) + "|" + (_ucErrKey || "") + "|" + bl + "|" + amtV + "|" + dayTxt;
+var structSig = ordered.join(",") + "|" + minC + "|" + maxC + "|" + scanInt + "|" + ssMin + "|" + (r0On ? 1 : 0) + "|" + (_ucErrKey || "") + "|" + bl + "|" + amtV + "|" + dayTxt + "|" + (autoOn ? 1 : 0) + "|" + maxLoss + "|" + minDur + "|" + sigAge + "|" + pairsArr.join(",");
 if (structSig !== _ucSig) {
 _ucSig = structSig;
 pillEl.innerHTML = ordered.map(function (id) { return itemMap[id]; }).join("");
@@ -1913,9 +1944,62 @@ return;
 }
 if (act === "bal") { if (window._atBalClick) window._atBalClick(); return; }
 if (act === "day") { if (window._atDayToggle) window._atDayToggle(); return; }
+if (act === "pairs") { _ucPairsToggle(); return; }
 if (act === "log") { _ls.nextAt = 0; _lsTick(); }
 });
 }
+function _ucPairsField() { var f = _lpFindField("pairs"); return f && Array.isArray(f.options) && f.options.length ? f.options : (ALL_PAIRS || []); }
+function _ucPairsRender() {
+var box = document.getElementById("atPairs");
+if (!box || box.style.display !== "flex" || box._busy) return;
+var cur = _lpSettingVal("pairs"); if (!Array.isArray(cur)) cur = [];
+var all = _ucPairsField().map(function (o) { return (o && typeof o === "object") ? o.value : o; });
+var rows = all.map(function (p) {
+return '<label class="atpItem"><span>' + _esc(getPairDisplayName(p)) + '</span><input type="checkbox" data-pp="' + _esc(p) + '"' + (cur.indexOf(p) >= 0 ? " checked" : "") + '></label>';
+}).join("");
+var html = '<div class="atpHead"><span>TRADE PAIRS ' + cur.length + '/' + all.length + '</span><span><button type="button" class="atpNav wide" data-pp-all="1" title="Select all pairs">ALL</button> <button type="button" class="atpNav" data-close="1" title="Close">\u2715</button></span></div><div class="atpPairs">' + rows + '</div>';
+if (box._h === html) return;
+var sc = box.querySelector(".atpPairs"), top = sc ? sc.scrollTop : 0;
+box._h = html;
+box.innerHTML = html;
+sc = box.querySelector(".atpPairs"); if (sc) sc.scrollTop = top;
+}
+function _ucPairsSend(list) {
+var box = document.getElementById("atPairs");
+if (!box) return;
+box._busy = true;
+srvControl({ action: "set_settings", patch: { pairs: list } }).then(function (res) {
+box._busy = false; box._h = "";
+if (!res || !res.ok) _ucFlashErr("pairs");
+_ucPairsRender();
+});
+}
+function _ucPairsToggle() {
+var box = document.getElementById("atPairs");
+if (!box) {
+var host = document.getElementById("main-container");
+if (!host) return;
+box = document.createElement("div");
+box.id = "atPairs";
+box.addEventListener("change", function (ev) {
+var t = ev.target;
+if (!t || !t.getAttribute || !t.getAttribute("data-pp")) return;
+var picked = Array.prototype.map.call(box.querySelectorAll("input[data-pp]:checked"), function (i) { return i.getAttribute("data-pp"); });
+_ucPairsSend(picked);
+});
+box.addEventListener("click", function (ev) {
+var el = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+if (!el) return;
+if (el.getAttribute("data-close")) { box.style.display = "none"; return; }
+if (el.getAttribute("data-pp-all")) _ucPairsSend(_ucPairsField().map(function (o) { return (o && typeof o === "object") ? o.value : o; }));
+});
+host.appendChild(box);
+}
+box.style.display = box.style.display === "flex" ? "none" : "flex";
+box._h = "";
+_ucPairsRender();
+}
+window._ucFlashErr = _ucFlashErr;
 window._ucRender = _ucRender;
 _ucRender();
 })();
@@ -2255,7 +2339,10 @@ window._atBalClick = function () {};
 window._atSetAmt = function (v) {
 var n = Math.round(Number(v) * 100) / 100;
 if (!isFinite(n) || n < MIN_AMT) return false;
-fetch("/control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "set_amount", amount: n }) }).then(poll);
+srvControl({ action: "set_amount", amount: n }).then(function (res) {
+if (res && res.ok) STAKE = n; else if (window._ucFlashErr) window._ucFlashErr("amt");
+poll();
+});
 STAKE = n;
 return true;
 };
