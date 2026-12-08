@@ -108,6 +108,7 @@ retryTimer = setTimeout(() => { retryTimer = null; load(); }, 15000);
 if (retryTimer.unref) retryTimer.unref();
 }
 function save(attempt) {
+if (!fbUrl) return Promise.resolve(true);
 if (!storeReady) {
 log("SETTINGS", "save skipped: stored settings not loaded yet, retrying load in 15s");
 scheduleLoadRetry();
@@ -181,6 +182,7 @@ return apply(patch, Object.assign({ source: "reset" }, opts));
 }
 async function load() {
 loaded = true;
+if (!fbUrl) return false;
 try {
 const r = await fetch(fbUrl, { signal: AbortSignal.timeout(8000) });
 if (!r.ok) { scheduleLoadRetry(); return false; }
