@@ -627,7 +627,7 @@ function parityMatches(text) {
 }
 function parityProblem(before, after, changed) {
   if (process.env.DEV_SKIP_PARITY === '1') return '';
-  const backFiles = changed.filter(function (f) { return /^(server|scanner|trader|settings)\.js$/i.test(f); });
+  const backFiles = changed.filter(function (f) { return /^(server|scanner|trader|settings|engine|autotrade)\.js$/i.test(f) || /^src\/.*\.js$/i.test(f); });
   const frontFiles = changed.filter(function (f) { return f.indexOf('public/') === 0; });
   if ((backFiles.length && frontFiles.length) || (!backFiles.length && !frontFiles.length)) return '';
   const sideFiles = frontFiles.length ? frontFiles : backFiles;
