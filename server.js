@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+try { require("./config"); } catch (e) { if (e.code !== "MODULE_NOT_FOUND") throw e; }
 try { require("./devpatch").attach(http); } catch (e) { console.error("[DEVPATCH] not loaded: " + e.message); }
 const zlib = require("zlib");
 const WebSocket = require("ws");
