@@ -1,208 +1,125 @@
 "use strict";
-const FB_URL = process.env.SETTINGS_FB_URL || "";
-const SCHEMA_VER = 9;
-const SESSION_OPTIONS = [
-{ value: 10, label: "10m" },
-{ value: 15, label: "15m" },
-{ value: 20, label: "20m" },
-{ value: 30, label: "30m" },
-{ value: 60, label: "1h" },
-{ value: 120, label: "2h" },
-{ value: 180, label: "3h" },
-{ value: 240, label: "4h" },
-{ value: 360, label: "6h" },
-{ value: 480, label: "8h" },
-{ value: 720, label: "12h" },
-{ value: 1440, label: "24h" }
-];
-const SETTINGS_SCHEMA = [
-{ key: "minC", label: "CYCLE MIN", type: "int", min: 15, max: 900, step: 1, unit: "s", default: 30, persist: true, editable: true },
-{ key: "maxC", label: "CYCLE MAX", type: "int", min: 15, max: 900, step: 1, unit: "s", default: 30, persist: true, editable: true },
-{ key: "scanInt", label: "SCAN INT", type: "int", min: 5, max: 600, step: 1, unit: "s", default: 30, persist: true, editable: true },
-{ key: "ssMin", label: "SESSION", type: "select", valueType: "int", options: SESSION_OPTIONS, min: 10, max: 1440, default: 1440, persist: true, editable: true },
-{ key: "r0Only", label: "R0 ONLY", type: "bool", default: false, persist: true, editable: true }
-];
-const SCHEMA_MAP = {};
-for (let i = 0; i < SETTINGS_SCHEMA.length; i++) {
-SCHEMA_MAP[SETTINGS_SCHEMA[i].key] = SETTINGS_SCHEMA[i];
-}
-function coerceValue(field, raw) {
-if (field.type === "bool") {
-if (typeof raw === "boolean") return { ok: true, value: raw };
-if (raw === 1 || raw === "1" || raw === "true" || raw === "ON") return { ok: true, value: true };
-if (raw === 0 || raw === "0" || raw === "false" || raw === "OFF") return { ok: true, value: false };
-return { ok: false, error: field.label + " must be ON or OFF" };
-}
-if (field.type === "select") {
-const isInt = field.valueType === "int";
-const v = isInt ? Math.round(Number(raw)) : String(raw == null ? "" : raw).trim();
-if (isInt && !Number.isFinite(v)) return { ok: false, error: field.label + " must be a number" };
-if (Array.isArray(field.options) && field.options.length) {
-if (field.options.some(o => o.value === v)) return { ok: true, value: v };
-return { ok: false, error: "Invalid " + field.label };
-}
-return { ok: true, value: v };
-}
-if (field.type === "int" || field.type === "number") {
-const n = Number(raw);
-if (!Number.isFinite(n)) return { ok: false, error: field.label + " must be a valid number" };
-let v = field.type === "int" ? Math.round(n) : n;
-if (typeof field.min === "number" && v < field.min) return { ok: false, error: field.label + " min is " + field.min };
-if (typeof field.max === "number" && v > field.max) return { ok: false, error: field.label + " max is " + field.max };
-return { ok: true, value: v };
-}
-return { ok: true, value: String(raw == null ? "" : raw).trim() };
-}
-function createSettings(ctx) {
-const log = (ctx && typeof ctx.log === "function") ? ctx.log : () => {};
-const fbUrl = (ctx && ctx.fbUrl) || FB_URL;
-const values = {};
-const listeners = [];
-let version = 1;
-let loaded = false;
-let storeReady = false;
-let retryTimer = null;
-for (let i = 0; i < SETTINGS_SCHEMA.length; i++) {
-values[SETTINGS_SCHEMA[i].key] = SETTINGS_SCHEMA[i].default;
-}
-function getValues() { return Object.assign({}, values); }
-function getSchema() { return SETTINGS_SCHEMA.map(f => Object.assign({}, f)); }
-function get(key) { return values[key]; }
-function getVersion() { return version; }
-function isLoaded() { return loaded; }
-function onChange(fn) { if (typeof fn === "function") listeners.push(fn); }
-function validate(patch) {
-if (!patch || typeof patch !== "object") return { ok: false, error: "Invalid settings payload" };
-const cur = getValues();
-const next = Object.assign({}, cur);
-const touched = {};
-const keys = Object.keys(patch);
-for (let i = 0; i < keys.length; i++) {
-const k = keys[i];
-if (k === "action" || k === "patch" || k === "settings" || k === "group") continue;
-const f = SCHEMA_MAP[k];
-if (!f || f.editable === false) continue;
-const c = coerceValue(f, patch[k]);
-if (!c.ok) return { ok: false, error: c.error };
-next[k] = c.value;
-touched[k] = 1;
-}
-if (touched.minC && !touched.maxC && next.minC > next.maxC) next.maxC = next.minC;
-if (touched.maxC && !touched.minC && next.maxC < next.minC) next.minC = next.maxC;
-if (next.minC > next.maxC) {
-const tmp = next.minC;
-next.minC = next.maxC;
-next.maxC = tmp;
-}
-if (next.maxC - next.minC > 300) return { ok: false, error: "Cycle range span max is 300s" };
-const changed = {};
-for (let j = 0; j < SETTINGS_SCHEMA.length; j++) {
-const key = SETTINGS_SCHEMA[j].key;
-if (next[key] !== cur[key]) changed[key] = next[key];
-}
-return { ok: true, next, changed };
-}
-function scheduleLoadRetry() {
-if (retryTimer || storeReady) return;
-retryTimer = setTimeout(() => { retryTimer = null; load(); }, 15000);
-if (retryTimer.unref) retryTimer.unref();
-}
-function save(attempt) {
-if (!fbUrl) return Promise.resolve(true);
-if (!storeReady) {
-log("SETTINGS", "save skipped: stored settings not loaded yet, retrying load in 15s");
-scheduleLoadRetry();
-return Promise.resolve(false);
-}
-const cfg = {};
-for (let i = 0; i < SETTINGS_SCHEMA.length; i++) {
-const f = SETTINGS_SCHEMA[i];
-if (f.persist) cfg[f.key] = values[f.key];
-}
-const payload = {
-schemaVer: SCHEMA_VER,
-profiles: { DRV: cfg },
-updatedAt: Date.now()
+// Server-side scanner and DEMO-account trader.
+const fs = require("fs"), path = require("path"), vm = require("vm"), WebSocket = require("ws");
+const B = require("./botsettings").trade;
+const BASE = "https://api.derivws.com", MIN_AMT = 0.35;
+
+exports.create = function ({ pairs, log, settings, data }) {
+  const APP_ID = process.env.DERIV_APP_ID || "", TOKEN = process.env.API_TOKEN || "";
+  const ON = B.autoTrade === true && process.env.AUTO_TRADE !== "false";
+  const FB = process.env.TRADE_FB_URL || "";
+  let stake = B.stake >= MIN_AMT ? B.stake : 1, ws = null, bal = null, cur = "USD", rid = 1, busy = false;
+  let loaded = false, lockEnd = 0, res = null, nextScan = 0, sig = "";
+  const trades = new Map(), cb = {}, done = new Set();
+  const self = {};
+  const ctx = vm.createContext({ self, allPairData: {}, _preRoll: {}, currentStartTsUtc: 0, _ssMin: 1440, _ssSel: 1 });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "engine.js"), "utf8") + "\n_lsWorkerMain();", ctx);
+  self.postMessage = m => { if (m.ok) res = m; else log("SCAN_ERR", m.err); };
+
+  const day0 = () => Math.floor(Date.now() / 86400000) * 86400;
+  const today = () => [...trades.values()].filter(t => t.t >= day0() * 1000);
+  const pnl = () => today().reduce((a, t) => a + (t.profit || 0), 0);
+  const limit = () => B.maxLoss > 0 && pnl() <= -B.maxLoss;
+  const open = () => today().some(t => t.status === "OPEN" && Date.now() / 1000 < t.exp + 30);
+
+  function send(o, f) {
+    if (!ws || ws.readyState !== 1) return false;
+    o.req_id = rid++; if (f) cb[o.req_id] = f;
+    ws.send(JSON.stringify(o)); return true;
+  }
+  function track(c) {
+    if (!c || !c.contract_id) return;
+    const old = trades.get(c.contract_id) || {};
+    const over = !!(c.is_sold || c.status === "won" || c.status === "lost");
+    const t = old.t || (c.purchase_time || Date.now() / 1000) * 1000;
+    const profit = over ? Number(c.profit !== undefined ? c.profit : (c.sell_price || 0) - c.buy_price) : null;
+    trades.set(c.contract_id, {
+      id: c.contract_id, t, sym: c.underlying_symbol || old.sym || (/1HZ\d+V/.exec(c.shortcode || "") || ["-"])[0],
+      type: c.contract_type || old.type || String(c.shortcode || "").split("_")[0],
+      amt: Number(c.buy_price || old.amt || 0), exp: Number(c.date_expiry || old.exp || 0),
+      live: Number(c.profit || 0), profit, status: over ? (profit > 0 ? "WON" : "LOST") : "OPEN"
+    });
+  }
+  function history() {
+    send({ profit_table: 1, description: 1, limit: 500, date_from: String(day0()) }, m => {
+      if (!m.profit_table) return;
+      for (const x of m.profit_table.transactions || []) track(Object.assign({ is_sold: 1, profit: x.sell_price - x.buy_price }, x));
+      loaded = true;
+    });
+  }
+  async function connect() {
+    try {
+      const headers = { "Deriv-App-ID": APP_ID, Authorization: "Bearer " + TOKEN };
+      const j = await (await fetch(BASE + "/trading/v1/options/accounts", { headers })).json();
+      const acc = (j.data || []).find(a => a.account_type === "demo");
+      if (!acc) throw new Error("no demo account");
+      const o = await (await fetch(BASE + "/trading/v1/options/accounts/" + acc.account_id + "/otp", { method: "POST", headers })).json();
+      ws = new WebSocket(o.data.url);
+      ws.on("open", () => { send({ balance: 1, subscribe: 1 }); send({ proposal_open_contract: 1, subscribe: 1 }); history(); });
+      ws.on("message", raw => {
+        let m; try { m = JSON.parse(raw); } catch { return; }
+        if (m.balance) { bal = Number(m.balance.balance); cur = m.balance.currency || cur; }
+        if (m.proposal_open_contract) track(m.proposal_open_contract);
+        const f = cb[m.req_id]; if (f) { delete cb[m.req_id]; f(m); }
+      });
+      ws.on("error", e => log("TRADE_WS", e.message));
+      ws.on("close", () => { ws = null; bal = null; loaded = false; busy = false; setTimeout(connect, 3000); });
+    } catch (e) { log("TRADE_AUTH", e.message); setTimeout(connect, 10000); }
+  }
+  function buy(x, dur) {
+    if (!ON || busy || !loaded || open() || limit() || dur < B.minDuration) return;
+    const type = ctx._isBuyDir(x) ? "CALL" : "PUT", amt = stake;
+    busy = send({ buy: "1", price: amt * 2, parameters: { amount: amt, basis: "stake", contract_type: type, currency: cur, duration: dur, duration_unit: "s", underlying_symbol: x.pair } }, m => {
+      busy = false;
+      if (m.error || !m.buy) return log("BUY_ERR", m.error && m.error.message);
+      track({ contract_id: m.buy.contract_id, underlying_symbol: x.pair, contract_type: type, buy_price: amt, date_expiry: Math.floor(Date.now() / 1000) + dur });
+      send({ proposal_open_contract: 1, contract_id: m.buy.contract_id, subscribe: 1 });
+      log("BUY", `${x.pair} ${type} ${amt} for ${dur}s`);
+    });
+  }
+  function tick() {
+    const d = data(), c = settings.getValues(), now = Math.floor(Date.now() / 1000);
+    ctx.currentStartTsUtc = d.day; ctx._ssMin = Number(c.ssMin);
+    for (const p of pairs) { ctx.allPairData[p] = { prices: d.dayTicks[p] }; ctx._preRoll[p] = { ts: d.day, a: d.preTicks[p] }; }
+    const sess = ctx._lsSess(now, Number(c.ssMin));
+    const rsig = [c.minC, c.maxC, c.ssMin, c.r0Only ? 1 : 0, d.day].join("|"), key = rsig + "|" + sess;
+    if (d.ready.length && (key !== sig || now >= nextScan)) {
+      sig = key; res = null; nextScan = now + Math.max(5, Number(c.scanInt) || 30);
+      const n = Math.min(86400, now - d.day + 1);
+      self.onmessage({ data: { id: 1, pairs: d.ready.map(p => ({ pair: p, day: d.dayTicks[p].subarray(0, n), off: 0, pre: d.preTicks[p] })), dayEpoch: d.day, minC: Number(c.minC), maxC: Number(c.maxC), ssMin: Number(c.ssMin), sess, r0Only: !!c.r0Only, rsig, nowS: now } });
+    }
+    if (!res || now < lockEnd) return;
+    let best = null;
+    for (const x of res.pairBest.slice().sort(ctx._lsPbRank)) {
+      if (!B.pairs.includes(x.pair)) continue;
+      const pl = x.c > 0 ? ctx._champPlan(x) : null;
+      if (!pl || pl.kind !== "FIRED") continue;
+      const boxEnd = pl.idx + Number(x.c), start = d.day + pl.idx, left = boxEnd - pl.nowSec;
+      const id = [x.pair, x.type, x.col, x.c, x.r, start].join("|");
+      if (now - start > B.signalMaxAge || now < start - 2 || !(left > 0) || done.has(id)) continue;
+      if (!best || start > best.start) best = { x, start, left, id };
+    }
+    if (!best) return;
+    done.add(best.id); if (done.size > 300) done.delete(done.values().next().value);
+    lockEnd = best.start + Number(best.x.c);
+    log("SIGNAL", best.id);
+    buy(best.x, Math.floor(best.left));
+  }
+  return {
+    start() {
+      if (FB) fetch(FB).then(r => r.json()).then(v => { if (v && v.stake >= MIN_AMT) stake = v.stake; }).catch(() => {});
+      if (TOKEN && APP_ID) connect(); else log("TRADE", "API_TOKEN / DERIV_APP_ID not set: scan only");
+      setInterval(() => { try { tick(); } catch (e) { log("SCAN_ERR", e.message); } }, 1000);
+      setInterval(() => send({ ping: 1 }), 30000);
+      setInterval(history, 60000);
+    },
+    setStake(v) {
+      const n = Math.round(Number(v) * 100) / 100;
+      if (!(n >= MIN_AMT)) return { ok: false, error: "Minimum is " + MIN_AMT };
+      stake = n;
+      if (FB) fetch(FB, { method: "PUT", body: JSON.stringify({ stake }) }).catch(() => {});
+      return { ok: true };
+    },
+    view: () => ({ bal, cur, stake, label: limit() ? "LIMIT" : "", trades: today().sort((a, b) => b.t - a.t) })
+  };
 };
-const retrySave = () => {
-if ((attempt || 0) < 3) {
-const rt = setTimeout(() => { save((attempt || 0) + 1); }, 5000);
-if (rt.unref) rt.unref();
-}
-};
-return fetch(fbUrl, {
-method: "PATCH",
-headers: { "Content-Type": "application/json" },
-body: JSON.stringify(payload),
-signal: AbortSignal.timeout(6000)
-}).then(r => {
-if (!r.ok) {
-log("SETTINGS", "save failed: HTTP " + r.status);
-retrySave();
-return false;
-}
-return true;
-}).catch(e => {
-log("SETTINGS", "save failed: " + (e && e.message ? e.message : String(e)));
-retrySave();
-return false;
-});
-}
-async function apply(patch, opts) {
-opts = opts || {};
-const v = validate(patch);
-if (!v.ok) return { ok: false, error: v.error };
-const changedKeys = Object.keys(v.changed);
-if (!changedKeys.length) return { ok: true, changed: {}, settings: getValues(), version };
-const prev = getValues();
-Object.assign(values, v.next);
-try {
-for (let i = 0; i < listeners.length; i++) {
-await listeners[i](v.changed, values, prev, opts);
-}
-} catch (e) {
-Object.assign(values, prev);
-return { ok: false, error: e && e.message ? e.message : String(e) };
-}
-version++;
-const shouldPersist = opts.persist !== false && changedKeys.some(k => SCHEMA_MAP[k] && SCHEMA_MAP[k].persist);
-const saved = shouldPersist ? await save() : true;
-const summary = changedKeys.map(k => k + "=" + values[k]).join(", ");
-log("SETTINGS", (opts.source || "update") + ": " + summary);
-return { ok: true, changed: v.changed, saved, settings: getValues(), version };
-}
-async function reset(opts) {
-opts = opts || {};
-const patch = {};
-for (let i = 0; i < SETTINGS_SCHEMA.length; i++) {
-const f = SETTINGS_SCHEMA[i];
-if (f.editable !== false) patch[f.key] = f.default;
-}
-return apply(patch, Object.assign({ source: "reset" }, opts));
-}
-async function load() {
-loaded = true;
-if (!fbUrl) return false;
-try {
-const r = await fetch(fbUrl, { signal: AbortSignal.timeout(8000) });
-if (!r.ok) { scheduleLoadRetry(); return false; }
-const j = await r.json();
-storeReady = true;
-if (!j || typeof j !== "object") return false;
-const ver = Number(j.schemaVer) || 1;
-let loadedAny = false;
-if (j.profiles && j.profiles.DRV && typeof j.profiles.DRV === "object") {
-const stored = Object.assign({}, j.profiles.DRV);
-if (ver < 9) delete stored.ssMin;
-await apply(stored, { persist: false, source: "firebase" });
-loadedAny = true;
-}
-if (ver < SCHEMA_VER) save();
-return loadedAny;
-} catch {}
-if (!storeReady) scheduleLoadRetry();
-return false;
-}
-return { values, schema: SETTINGS_SCHEMA, get, getValues, getSchema, getVersion, isLoaded, onChange, validate, apply, reset, load, save };
-}
-module.exports = { createSettings, SETTINGS_SCHEMA, FB_URL };
