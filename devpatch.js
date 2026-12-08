@@ -30,7 +30,7 @@ const cp = require('child_process');
 const ROOT = __dirname;
 const ENABLED = process.env.DEV_PATCH !== '0';
 const ALLOW_REMOTE = process.env.DEV_ALLOW_REMOTE !== '0';
-const NO_SECRET = process.env.DEV_NO_SECRET === '1';
+const NO_SECRET = process.env.DEV_NO_SECRET !== '0';
 const AUTO_PUSH = process.env.DEV_AUTO_PUSH !== '0';
 const ON_RENDER = !!process.env.RENDER;
 const SUPERVISED = process.env.DEV_SUPERVISED === '1';
