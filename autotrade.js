@@ -1,13 +1,14 @@
 "use strict";
 // Server-side scanner and DEMO-account trader.
 const fs = require("fs"), path = require("path"), vm = require("vm"), WebSocket = require("ws");
-const BASE = "https://api.derivws.com", MIN_DUR = 15, FRESH = 25, MIN_AMT = 0.35;
+const B = require("./botsettings").trade;
+const BASE = "https://api.derivws.com", MIN_AMT = 0.35;
 
 exports.create = function ({ pairs, log, settings, data }) {
   const APP_ID = process.env.DERIV_APP_ID || "", TOKEN = process.env.API_TOKEN || "";
-  const ON = process.env.AUTO_TRADE === "true";
+  const ON = B.autoTrade === true && process.env.AUTO_TRADE !== "false";
   const FB = process.env.TRADE_FB_URL || "";
-  let stake = Number(process.env.STAKE) || 1, ws = null, bal = null, cur = "USD", rid = 1, busy = false;
+  let stake = B.stake >= MIN_AMT ? B.stake : 1, ws = null, bal = null, cur = "USD", rid = 1, busy = false;
   let loaded = false, lockEnd = 0, res = null, nextScan = 0, sig = "";
   const trades = new Map(), cb = {}, done = new Set();
   const self = {};
@@ -17,6 +18,8 @@ exports.create = function ({ pairs, log, settings, data }) {
 
   const day0 = () => Math.floor(Date.now() / 86400000) * 86400;
   const today = () => [...trades.values()].filter(t => t.t >= day0() * 1000);
+  const pnl = () => today().reduce((a, t) => a + (t.profit || 0), 0);
+  const limit = () => B.maxLoss > 0 && pnl() <= -B.maxLoss;
   const open = () => today().some(t => t.status === "OPEN" && Date.now() / 1000 < t.exp + 30);
 
   function send(o, f) {
@@ -64,7 +67,7 @@ exports.create = function ({ pairs, log, settings, data }) {
     } catch (e) { log("TRADE_AUTH", e.message); setTimeout(connect, 10000); }
   }
   function buy(x, dur) {
-    if (!ON || busy || !loaded || open() || dur < MIN_DUR) return;
+    if (!ON || busy || !loaded || open() || limit() || dur < B.minDuration) return;
     const type = ctx._isBuyDir(x) ? "CALL" : "PUT", amt = stake;
     busy = send({ buy: "1", price: amt * 2, parameters: { amount: amt, basis: "stake", contract_type: type, currency: cur, duration: dur, duration_unit: "s", underlying_symbol: x.pair } }, m => {
       busy = false;
@@ -88,11 +91,12 @@ exports.create = function ({ pairs, log, settings, data }) {
     if (!res || now < lockEnd) return;
     let best = null;
     for (const x of res.pairBest.slice().sort(ctx._lsPbRank)) {
+      if (!B.pairs.includes(x.pair)) continue;
       const pl = x.c > 0 ? ctx._champPlan(x) : null;
       if (!pl || pl.kind !== "FIRED") continue;
       const boxEnd = pl.idx + Number(x.c), start = d.day + pl.idx, left = boxEnd - pl.nowSec;
       const id = [x.pair, x.type, x.col, x.c, x.r, start].join("|");
-      if (now - start > FRESH || now < start - 2 || !(left > 0) || done.has(id)) continue;
+      if (now - start > B.signalMaxAge || now < start - 2 || !(left > 0) || done.has(id)) continue;
       if (!best || start > best.start) best = { x, start, left, id };
     }
     if (!best) return;
@@ -116,6 +120,6 @@ exports.create = function ({ pairs, log, settings, data }) {
       if (FB) fetch(FB, { method: "PUT", body: JSON.stringify({ stake }) }).catch(() => {});
       return { ok: true };
     },
-    view: () => ({ bal, cur, stake, label: "", trades: today().sort((a, b) => b.t - a.t) })
+    view: () => ({ bal, cur, stake, label: limit() ? "LIMIT" : "", trades: today().sort((a, b) => b.t - a.t) })
   };
 };
