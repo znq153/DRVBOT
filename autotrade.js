@@ -1,14 +1,16 @@
 "use strict";
 // Server-side scanner and DEMO-account trader.
+// Every trade setting (autoTrade, stake, maxLoss, minDuration, signalMaxAge, pairs) is read LIVE from the settings store,
+// so a change made on the bottom bar applies on the very next tick.
 const fs = require("fs"), path = require("path"), vm = require("vm"), WebSocket = require("ws");
-const B = require("./botsettings").trade;
 const BASE = "https://api.derivws.com", MIN_AMT = 0.35;
 
 exports.create = function ({ pairs, log, settings, data }) {
   const APP_ID = process.env.DERIV_APP_ID || "", TOKEN = process.env.API_TOKEN || "";
-  const ON = B.autoTrade === true && process.env.AUTO_TRADE !== "false";
-  const FB = process.env.TRADE_FB_URL || "";
-  let stake = B.stake >= MIN_AMT ? B.stake : 1, ws = null, bal = null, cur = "USD", rid = 1, busy = false;
+  const cfg = () => settings.getValues();
+  const on = () => cfg().autoTrade === true;
+  const stake = () => { const s = Number(cfg().stake); return s >= MIN_AMT ? s : 1; };
+  let ws = null, bal = null, cur = "USD", rid = 1, busy = false;
   let loaded = false, lockEnd = 0, res = null, nextScan = 0, sig = "";
   const trades = new Map(), cb = {}, done = new Set();
   const self = {};
@@ -19,7 +21,7 @@ exports.create = function ({ pairs, log, settings, data }) {
   const day0 = () => Math.floor(Date.now() / 86400000) * 86400;
   const today = () => [...trades.values()].filter(t => t.t >= day0() * 1000);
   const pnl = () => today().reduce((a, t) => a + (t.profit || 0), 0);
-  const limit = () => B.maxLoss > 0 && pnl() <= -B.maxLoss;
+  const limit = () => { const m = Number(cfg().maxLoss); return m > 0 && pnl() <= -m; };
   const open = () => today().some(t => t.status === "OPEN" && Date.now() / 1000 < t.exp + 30);
 
   function send(o, f) {
@@ -67,8 +69,8 @@ exports.create = function ({ pairs, log, settings, data }) {
     } catch (e) { log("TRADE_AUTH", e.message); setTimeout(connect, 10000); }
   }
   function buy(x, dur) {
-    if (!ON || busy || !loaded || open() || limit() || dur < B.minDuration) return;
-    const type = ctx._isBuyDir(x) ? "CALL" : "PUT", amt = stake;
+    if (!on() || busy || !loaded || open() || limit() || dur < Number(cfg().minDuration)) return;
+    const type = ctx._isBuyDir(x) ? "CALL" : "PUT", amt = stake();
     busy = send({ buy: "1", price: amt * 2, parameters: { amount: amt, basis: "stake", contract_type: type, currency: cur, duration: dur, duration_unit: "s", underlying_symbol: x.pair } }, m => {
       busy = false;
       if (m.error || !m.buy) return log("BUY_ERR", m.error && m.error.message);
@@ -91,12 +93,12 @@ exports.create = function ({ pairs, log, settings, data }) {
     if (!res || now < lockEnd) return;
     let best = null;
     for (const x of res.pairBest.slice().sort(ctx._lsPbRank)) {
-      if (!B.pairs.includes(x.pair)) continue;
+      if (!c.pairs.includes(x.pair)) continue;
       const pl = x.c > 0 ? ctx._champPlan(x) : null;
       if (!pl || pl.kind !== "FIRED") continue;
       const boxEnd = pl.idx + Number(x.c), start = d.day + pl.idx, left = boxEnd - pl.nowSec;
       const id = [x.pair, x.type, x.col, x.c, x.r, start].join("|");
-      if (now - start > B.signalMaxAge || now < start - 2 || !(left > 0) || done.has(id)) continue;
+      if (now - start > Number(c.signalMaxAge) || now < start - 2 || !(left > 0) || done.has(id)) continue;
       if (!best || start > best.start) best = { x, start, left, id };
     }
     if (!best) return;
@@ -107,19 +109,12 @@ exports.create = function ({ pairs, log, settings, data }) {
   }
   return {
     start() {
-      if (FB) fetch(FB).then(r => r.json()).then(v => { if (v && v.stake >= MIN_AMT) stake = v.stake; }).catch(() => {});
       if (TOKEN && APP_ID) connect(); else log("TRADE", "API_TOKEN / DERIV_APP_ID not set: scan only");
       setInterval(() => { try { tick(); } catch (e) { log("SCAN_ERR", e.message); } }, 1000);
       setInterval(() => send({ ping: 1 }), 30000);
       setInterval(history, 60000);
     },
-    setStake(v) {
-      const n = Math.round(Number(v) * 100) / 100;
-      if (!(n >= MIN_AMT)) return { ok: false, error: "Minimum is " + MIN_AMT };
-      stake = n;
-      if (FB) fetch(FB, { method: "PUT", body: JSON.stringify({ stake }) }).catch(() => {});
-      return { ok: true };
-    },
-    view: () => ({ bal, cur, stake, label: limit() ? "LIMIT" : "", trades: today().sort((a, b) => b.t - a.t) })
+    setStake(v) { return settings.apply({ stake: v }, { source: "control" }); },
+    view: () => ({ bal, cur, stake: stake(), auto: on(), label: limit() ? "LIMIT" : "", trades: today().sort((a, b) => b.t - a.t) })
   };
 };
