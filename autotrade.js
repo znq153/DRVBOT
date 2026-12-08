@@ -5,7 +5,7 @@ const BASE = "https://api.derivws.com", MIN_DUR = 15, FRESH = 25, MIN_AMT = 0.35
 
 exports.create = function ({ pairs, log, settings, data }) {
   const APP_ID = process.env.DERIV_APP_ID || "", TOKEN = process.env.API_TOKEN || "";
-  const ON = process.env.AUTO_TRADE === "true", MAX_LOSS = Number(process.env.MAX_LOSS) || 10;
+  const ON = process.env.AUTO_TRADE === "true";
   const FB = process.env.TRADE_FB_URL || "";
   let stake = Number(process.env.STAKE) || 1, ws = null, bal = null, cur = "USD", rid = 1, busy = false;
   let loaded = false, lockEnd = 0, res = null, nextScan = 0, sig = "";
@@ -17,7 +17,6 @@ exports.create = function ({ pairs, log, settings, data }) {
 
   const day0 = () => Math.floor(Date.now() / 86400000) * 86400;
   const today = () => [...trades.values()].filter(t => t.t >= day0() * 1000);
-  const pnl = () => today().reduce((a, t) => a + (t.profit || 0), 0);
   const open = () => today().some(t => t.status === "OPEN" && Date.now() / 1000 < t.exp + 30);
 
   function send(o, f) {
@@ -65,7 +64,7 @@ exports.create = function ({ pairs, log, settings, data }) {
     } catch (e) { log("TRADE_AUTH", e.message); setTimeout(connect, 10000); }
   }
   function buy(x, dur) {
-    if (!ON || busy || !loaded || open() || pnl() <= -MAX_LOSS || dur < MIN_DUR) return;
+    if (!ON || busy || !loaded || open() || dur < MIN_DUR) return;
     const type = ctx._isBuyDir(x) ? "CALL" : "PUT", amt = stake;
     busy = send({ buy: "1", price: amt * 2, parameters: { amount: amt, basis: "stake", contract_type: type, currency: cur, duration: dur, duration_unit: "s", underlying_symbol: x.pair } }, m => {
       busy = false;
@@ -117,6 +116,6 @@ exports.create = function ({ pairs, log, settings, data }) {
       if (FB) fetch(FB, { method: "PUT", body: JSON.stringify({ stake }) }).catch(() => {});
       return { ok: true };
     },
-    view: () => ({ bal, cur, stake, label: !ON ? "" : pnl() <= -MAX_LOSS ? "LIMIT" : "", trades: today().sort((a, b) => b.t - a.t) })
+    view: () => ({ bal, cur, stake, label: "", trades: today().sort((a, b) => b.t - a.t) })
   };
 };
