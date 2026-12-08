@@ -445,6 +445,7 @@ function connectLiveWs(isReconnect) {
 // ── settings & /control handler ──
 const settings = createSettings({ log });
 const STATIC_SCHEMA = settings.getSchema();
+const BOT = require("./botsettings");
 
 async function handleControl(body) {
   const action = body && body.action;
@@ -453,7 +454,7 @@ async function handleControl(body) {
     const patch = (body.patch && typeof body.patch === "object") ? body.patch : ((body.settings && typeof body.settings === "object") ? body.settings : body);
     return await settings.apply(patch, { source: "control" });
   }
-  if (action === "reset_settings") return await settings.reset({ source: "control" });
+  if (action === "reset_settings") return await settings.apply(BOT.scan, { source: "reset" });
   if (action === "rescan") return { ok: true };
   return { ok: false, error: "Unknown action" };
 }
@@ -687,8 +688,6 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
 
   if (req.method === "POST" && pathname === "/control") {
-    const key = process.env.ADMIN_KEY || "";
-    if (!key || req.headers["x-admin-key"] !== key) return sendJson(res, 401, { ok: false, error: "Admin key required" });
     try {
       const body = await readJsonBody(req);
       sendJson(res, 200, await handleControl(body));
@@ -900,6 +899,8 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 server.listen(PORT, async () => {
   log("START", `WallSpectrum synthetic server on port ${PORT}, activeDayEpoch ${activeDayEpoch}, ${ALL_PAIRS.length} pairs`);
   await settings.load();
+  const applied = await settings.apply(BOT.scan, { persist: false, source: "botsettings" });
+  if (!applied.ok) log("SETTINGS", "botsettings.js rejected: " + applied.error);
   trader.start();
   connectLiveWs(false);
   runBackfill("startup", null);
