@@ -49,7 +49,7 @@ const GH_BRANCH = process.env.GH_BRANCH || 'main';
 const GH_API = String(process.env.GH_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
 
 // Files the tool may never create, overwrite or delete (the recovery layer + launchers + lock file + dot dirs)
-const PROTECTED = /^(devpatch\.js|supervisor\.js|public\/dev\.html|start\.(bat|sh)|start_patcher\.bat|patcher\.py|package-lock\.json)$|^(\.|node_modules\/|backups\/|pull_backups\/|_to_delete\/)/;
+const PROTECTED = /^(devpatch\.js|supervisor\.js|public\/dev\.html|start\.(bat|sh)|start_patcher\.bat|patcher\.py|package-lock\.json|config\.js)$|^(\.|node_modules\/|backups\/|pull_backups\/|_to_delete\/)/;
 const TEXT_RE = /\.(js|html|json|css)$/i;
 const SKIP_DIRS = { '.git': 1, 'node_modules': 1, '.devpatch': 1, 'backups': 1, 'pull_backups': 1, '_to_delete': 1 };
 
