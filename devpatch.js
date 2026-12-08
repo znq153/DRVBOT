@@ -1,8 +1,8 @@
 'use strict';
 /* devpatch.js - the in-app patch engine for WALLSPECTRUM (replaces patcher.py).
  *
- * Same workflow as the EXT OS patch bar: payload (index / lite parts) -> AI reply -> find-and-replace
- * blocks -> guards -> atomic save + verify -> auto-push to GitHub -> reload/restart -> undo.
+ * Direct Modular File workflow: payload (auto-selected full modular files matching the prompt) ->
+ * AI reply -> find-and-replace blocks -> guards -> atomic save + verify -> auto-push -> reload/restart -> undo.
  *
  * SAFETY RULES (do not weaken):
  *   - OFF unless DEV_PATCH=1. Needs a secret (DEV_SECRET, 16+ chars) sent as the x-dev-secret header.
@@ -72,16 +72,17 @@ let devHist = { undo: [], redo: [] };
 let CLIENT_ERRS = [];
 function devSessionErrors() { return CLIENT_ERRS; }
 
-// ---------- the patch-format prompt (bot version of EXT OS SUPER_PROMPT) ----------
+// ---------- the patch-format prompt (Direct Modular File Mode — no indexing, no @parts) ----------
 const SUPER_PROMPT = [
-  '[Give me the result as Find-and-Replace blocks for a multi-file project (a Node.js trading-data bot: server.js, scanner.js, trader.js, settings.js, public/index.html, package.json).',
+  '[Give me the result as Find-and-Replace blocks for a modular Node.js trading-data bot (server.js, src/*.js, engine.js, autotrade.js, settings.js, botsettings.js, public/index.html, public/css/app.css, public/js/*.js, package.json).',
+  'DIRECT MODULAR FILE MODE (NO INDEXING, NO @parts): the relevant modular files for this prompt are ALREADY attached in full below. Do NOT ask for @partN chunks and do NOT reply with an index step — write the complete Find-and-Replace patch directly in ONE pass.',
   'FORMAT: the WHOLE patch goes in ONE fenced code block (triple backticks). The first line inside the fence is the FILE header, and the fence contains ONLY headers, OLD code, ' + DEV_SPLIT + ' lines, NEW code and ' + DEV_BLOCK + ' lines, never a sentence:',
-  '==== FILE: server.js ====',
+  '==== FILE: src/http-routes.js ====',
   '(OLD code, copied exactly from the code shown, unique inside that file, with 6-8 lines of unchanged context)',
   DEV_SPLIT,
   '(NEW code, same context lines kept)',
   'Several independent fixes: keep them all inside the same single fenced code block and separate the blocks with ' + DEV_BLOCK + ' on its own line. Every block needs its own FILE header. If any block fails, NOTHING is applied.',
-  'New file: put its path in the FILE header, leave the OLD part empty and write the whole file after the ' + DEV_SPLIT + ' line. Delete a file: empty OLD and the single line ' + DEV_DELETE + ' after the split line. Files in subfolders are addressed by path, for example public/index.html.',
+  'New file: put its path in the FILE header, leave the OLD part empty and write the whole file after the ' + DEV_SPLIT + ' line. Delete a file: empty OLD and the single line ' + DEV_DELETE + ' after the split line. Files in subfolders are addressed by path, for example src/http-routes.js or public/js/chart.js.',
   'The 11 Surgery Scenarios You Must Handle:',
   'Scenario 1 (The Swap): changing one value or line for another.',
   'Scenario 2 (The Excision): deleting code while keeping the rest of the file clean.',
@@ -92,13 +93,13 @@ const SUPER_PROMPT = [
   'Scenario 7 (The Sweep): renaming a word/variable everywhere it appears.',
   'Scenario 8 (The Database Bump): updating saved data settings so the app does not crash on old info.',
   'Scenario 9 (The Link Shift): changing where the app connects to (APIs, URLs, tokens).',
-  'Scenario 10 (The Sync): when you change one side of a pair (server.js / scanner.js / trader.js / settings.js and public/index.html, an endpoint or shared state/lock/signal contract), you MUST also update the other side in the SAME patch.',
+  'Scenario 10 (The Sync): when you change one side of a pair (server.js / src/*.js / engine.js / autotrade.js / settings.js and public/index.html / public/js/*.js, an endpoint or shared state/lock/signal contract), you MUST also update the other side in the SAME patch.',
   'Scenario 11 (The Layer Fix): fixing UI issues where things are hidden or unclickable.',
-  'HARDCORE DUAL-END PARITY RULE (enforced by engine guard): whenever a request affects signal scanning, locking, lock slots (buy/buy2/sell/sell2), REV/MOM filtering, thresholds (80% / LOCK_MIN_PCT), persistence, table signal selection/caps, auto-trading rules, or /state /status /scan /control /ticks data, you MUST inspect and patch BOTH backend (scanner.js / trader.js / server.js / settings.js) AND frontend (public/index.html) together in the SAME single patch. Never patch only public/index.html to override or fake backend signal/lock logic, and never patch only backend without updating public/index.html to match. If the other side is not shown yet, reply ONLY with its @part names and NO patch. Never emit a no-op block where NEW equals OLD (rejected by engine).',
+  'HARDCORE DUAL-END PARITY RULE (enforced by engine guard): whenever a request affects signal scanning, locking, lock slots (buy/buy2/sell/sell2), REV/MOM filtering, thresholds (80% / LOCK_MIN_PCT), persistence, table signal selection/caps, auto-trading rules, or /state /status /scan /control /ticks data, you MUST inspect and patch BOTH backend (server.js / src/*.js / engine.js / autotrade.js / settings.js) AND frontend (public/index.html / public/js/*.js) together in the SAME single patch. Never patch only one side. Only if a required file is NOT attached below, reply with ONLY its @filepath (for example @src/http-routes.js or @public/js/chart.js) and NO patch. Never emit a no-op block where NEW equals OLD (rejected by engine).',
   'If any variable is declared with const or let inside a function or block that gets re-executed, move the declaration outside or convert it to var. Never declare the same identifier twice in the same scope.',
-  'server.js, scanner.js, trader.js, settings.js and package.json need a server restart/redeploy (the tool tests them with a boot canary first). public/index.html only reloads the page. Never touch devpatch.js, supervisor.js or public/dev.html: they are protected. Never put a line longer than 3000 characters or a base64 blob in a patch.',
+  'Backend files (server.js, src/*.js, engine.js, autotrade.js, settings.js, package.json) need a server restart/redeploy (the tool tests them with a boot canary first). Frontend files (public/*) only reload the page. Never touch devpatch.js, supervisor.js or public/dev.html: they are protected. Never put a line longer than 3000 characters or a base64 blob in a patch.',
   'OUTPUT RULE (strict, the tool reads your reply by machine): your reply is exactly ONE fenced code block with the whole patch in it, preceded by at most ONE plain sentence naming the confirmed cause. Nothing at all after the fence and nothing between fences. Never put prose, comments about the patch, warnings, error messages or annotations inside the fence. A patch written outside a fenced code block is rejected. If you have a concern about the existing code, state it in that one plain sentence BEFORE the fence, never inside it.',
-  'ROOT-CAUSE RULE: never patch from a guess. Before any patch, trace the cause end to end: what produces the behaviour, what calls, overrides, saves or restores it, and what runs it at startup. If any link of that chain is not in the code shown, reply with ONLY the @names of the parts you need and NO patch. Once the cause is confirmed, give ONE definitive set of blocks (no alternatives, no apply-this-if options) and put one plain sentence naming the confirmed cause before the code.',
+  'ROOT-CAUSE RULE: never patch from a guess. Before any patch, trace the cause end to end: what produces the behaviour, what calls, overrides, saves or restores it, and what runs it at startup. Only if a needed modular file is missing from the attached files, reply with ONLY its @filepath (never @partN) and NO patch. Once confirmed, give ONE definitive set of blocks (no alternatives, no apply-this-if options) and put one plain sentence naming the confirmed cause before the code.',
   'LIVE TRADER RULE: this server may place demo trades. Never change stake, account type, or anything that could place orders unless the request says so explicitly.',
   'Before you give me the solution, double-check that you have not left any bracket } or parenthesis ) unclosed.]'
 ].join('\n') + '\n';
@@ -109,9 +110,8 @@ function sha(buf) { return crypto.createHash('sha256').update(buf).digest('hex')
 // The patch engine: block parser, find-and-replace matcher, parts ("lite mode"), labels.
 // Pure functions over devWorkspace ({ 'path': 'text with \n line ends' }). No DOM, no network.
 // =====================================================================================================
-const LITE_SMALL = 45000;   // whole project at or below this many characters: send everything, no parts
-const PART_SOFT = 6000;     // a part ends at the first good boundary after this many characters
-const PART_HARD = 12000;    // ...or at the latest here
+const MAX_DIRECT_CHARS = 125000; // max total chars of auto-selected modular files in one payload
+const MAX_DIRECT_FILES = 8;      // max auto-selected modular files (explicitly requested files always included)
 
 function normNL(s) { return String(s == null ? '' : s).replace(/\r\n?/g, '\n'); }
 function trimBlankEdges(s) { return s.replace(/^(?:[ \t]*\n)+/, '').replace(/(?:\n[ \t]*)+$/, ''); }
@@ -270,149 +270,284 @@ function devDescribe(f, a, b) {
   return f + ' (+' + (y.length - p - s) + ' -' + (x.length - p - s) + ', near line ' + (p + 1) + ')';
 }
 
-// ---------- parts ("lite mode"): split big files so the AI only sees what it asks for ----------
-function isBoundary(cur, next) {
-  if (!/^(?:async\s+function|function|class|const|let|var|\/\/|\/\*|<script|<style|<\/script|<\/style|<div|<section|<header|<main|@media|\.|#)/.test(next)) return false;
-  return /^\s*$/.test(cur) || /^[}\])]/.test(cur) || /^<\//.test(cur);
+// ---------- direct modular file selector (replaces INDEX MODE & @parts) ----------
+function sortFiles(list) {
+  function rank(f) {
+    if (f === 'server.js') return 0;
+    if (f.indexOf('src/') === 0) return 1;
+    if (f.indexOf('public/') !== 0) return 2;
+    if (f === 'public/index.html') return 3;
+    if (f.indexOf('public/css/') === 0) return 4;
+    if (f.indexOf('public/js/') === 0) return 5;
+    return 6;
+  }
+  return list.slice().sort(function (a, b) {
+    return rank(a) - rank(b) || (a < b ? -1 : (a > b ? 1 : 0));
+  });
 }
-function partNames(lines, s, e) {
+
+function fileTopSymbols(text) {
   const out = [];
-  for (let i = s; i <= e && out.length < 60; i++) {
-    const m = /^\s{0,4}(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/.exec(lines[i]) || /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(lines[i]);
+  const lines = String(text || '').split('\n');
+  for (let i = 0; i < lines.length && out.length < 12; i++) {
+    const m = /^\s{0,4}(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/.exec(lines[i])
+      || /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(lines[i]);
     if (m && out.indexOf(m[1]) < 0) out.push(m[1]);
   }
   return out;
 }
-function buildChunks() {
-  const files = Object.keys(devWorkspace).sort(function (a, b) {
-    const ra = a === 'server.js' ? 0 : (a.indexOf('public/') === 0 ? 2 : 1), rb = b === 'server.js' ? 0 : (b.indexOf('public/') === 0 ? 2 : 1);
-    return ra - rb || (a < b ? -1 : 1);
-  });
-  const chunks = [];
-  let n = 0;
-  files.forEach(function (f) {
-    const lines = devWorkspace[f].split('\n');
-    let s = 0, size = 0;
-    function push(e) {
-      n++;
-      chunks.push({ n: n, file: f, s: s + 1, e: e + 1, t: lines.slice(s, e + 1).join('\n'), names: partNames(lines, s, e) });
-      s = e + 1;
-      size = 0;
-    }
-    for (let i = 0; i < lines.length; i++) {
-      size += lines[i].length + 1;
-      if (i === lines.length - 1) { push(i); break; }
-      if (size >= PART_HARD || (size >= PART_SOFT && isBoundary(lines[i], lines[i + 1]))) push(i);
-    }
-  });
-  return chunks;
+
+function fileSummary(f, text) {
+  const lines = String(text || '').split('\n').length;
+  const kb = (Math.round(String(text || '').length / 100) / 10).toFixed(1);
+  const syms = fileTopSymbols(text);
+  return '@' + f + ' (' + lines + 'L, ' + kb + 'k)' + (syms.length ? ' : ' + syms.slice(0, 8).join(', ') : '');
 }
-function liteBuild() {
-  let total = 0;
-  Object.keys(devWorkspace).forEach(function (f) { total += devWorkspace[f].length; });
-  return total <= LITE_SMALL ? [] : buildChunks();
-}
-function liteTags(s) {
+
+function fileTags(s) {
   const out = [];
-  (String(s || '').match(/@[\w$-]+/g) || []).forEach(function (t) { const n = t.slice(1); if (out.indexOf(n) < 0) out.push(n); });
-  return out;
-}
-function tagChunks(tags, chunks) {
-  const pick = {};
-  tags.forEach(function (t) {
-    const lo = String(t).toLowerCase();
-    const m = /^p(?:art)?(\d+)$/.exec(lo);
-    if (m) { chunks.forEach(function (c) { if (c.n === Number(m[1])) pick[c.n] = 1; }); return; }
-    let hit = false;
-    chunks.forEach(function (c) {
-      const base = c.file.split('/').pop();
-      if (lo === base.toLowerCase() || lo === base.replace(/\.[^.]+$/, '').toLowerCase()) { pick[c.n] = 1; hit = true; }
-    });
-    if (hit) return;
-    chunks.forEach(function (c) { if (c.names.indexOf(t) >= 0) { pick[c.n] = 1; hit = true; } });
-    if (hit) return;
-    chunks.forEach(function (c) { if (c.names.some(function (x) { return x.toLowerCase() === lo; })) pick[c.n] = 1; });
+  (String(s || '').match(/@[\w./$-]+/g) || []).forEach(function (t) {
+    const n = t.slice(1).replace(/[.,;:!?)]+$/, '');
+    if (n && out.indexOf(n) < 0) out.push(n);
   });
-  return chunks.filter(function (c) { return pick[c.n]; });
-}
-function devKnownTag(t) {
-  const name = String(t).replace(/^@/, '');
-  if (name.toLowerCase() === 'auto') return true;
-  return tagChunks([name], buildChunks()).length > 0;
-}
-function partHeader(c) { return '=== PART ' + c.n + ' ' + c.file + ' (lines ' + c.s + '-' + c.e + ') @part' + c.n + ' ==='; }
-function outline(chunks) {
-  return chunks.map(function (c) { return '@part' + c.n + '  ' + c.file + ' lines ' + c.s + '-' + c.e + ' (' + (Math.round(c.t.length / 100) / 10) + 'k chars)' + (c.names.length ? ' : ' + c.names.slice(0, 10).join(', ') + (c.names.length > 10 ? ', +' + (c.names.length - 10) + ' more' : '') : ''); }).join('\n');
-}
-function liteIndex() {
-  const ch = buildChunks();
-  return 'INDEX MODE: the code is NOT included, only a map of its parts. Read the request, then reply with ONLY the @names of the parts you need to see (for example @part3 @part7, or a function name such as @renderRows), nothing else and NO patch. Ask for every part the cause could pass through: the code that produces the behaviour, whatever calls, overrides, saves or restores it, the startup code, and ALWAYS BOTH ends (backend scanner.js/trader.js/server.js/settings.js AND frontend public/index.html) whenever signals, locks, slots, REV/MOM filtering, persistence, tables, trades, or API endpoints are involved.\n\nPARTS:\n' + outline(ch);
-}
-// arg = the instruction (with @tags) or, for the error report, the OLD code that failed to match
-function liteSource(arg) {
-  const ch = buildChunks();
-  if (!ch.length) return '(no project files)';
-  arg = String(arg || '');
-  const tags = liteTags(arg).filter(function (x) { return x.toLowerCase() !== 'auto'; });
-  let sel = [];
-  if (tags.length) sel = tagChunks(tags, ch);
-  else if (!arg.trim() || /@auto\b/i.test(arg)) sel = ch;
-  if (!sel.length && arg.trim()) {
-    const want = arg.split('\n').map(function (l) { return l.trim(); }).filter(function (l, i, a) { return l.length >= 12 && a.indexOf(l) === i; }).sort(function (a, b) { return b.length - a.length; }).slice(0, 12);
-    const scored = ch.map(function (c) { return { c: c, s: want.filter(function (l) { return c.t.indexOf(l) >= 0; }).length }; }).filter(function (x) { return x.s > 0; }).sort(function (a, b) { return b.s - a.s; }).slice(0, 3);
-    sel = scored.map(function (x) { return x.c; }).sort(function (a, b) { return a.n - b.n; });
-  }
-  if (!sel.length) {
-    let total = 0;
-    ch.forEach(function (c) { total += c.t.length; });
-    if (total <= LITE_SMALL) sel = ch; else return liteIndex();
-  }
-  let out = 'LITE MODE: only the requested parts are shown in full. Line numbers are those of the file.\n\n' + sel.map(function (c) { return partHeader(c) + '\n' + c.t; }).join('\n\n');
-  const rest = ch.filter(function (c) { return sel.indexOf(c) < 0; });
-  if (rest.length) out += '\n\nOTHER PARTS (not shown):\n' + outline(rest) + '\nIf the cause may pass through a part that is not shown (especially the other end of a backend/frontend pair), reply with ONLY its @name and NO patch.';
   return out;
 }
-function devFmtErr(e, chunks) {
-  let s = '- ' + String(e.m || e.message || '').slice(0, 300);
-  if (e.f) {
-    s += ' [' + e.f + (e.l ? ':' + e.l + (e.c ? ':' + e.c : '') : '');
-    const hit = (chunks || []).filter(function (ch) { return ch.file === e.f && e.l >= ch.s && e.l <= ch.e; })[0];
-    if (hit) s += ', part ' + hit.n + ' @part' + hit.n;
-    s += ']';
-  }
-  return s;
+
+function resolveTagToFiles(tag, allFiles) {
+  const raw = String(tag || '').replace(/^@/, '').replace(/\\/g, '/').replace(/^\.?\//, '');
+  const lo = raw.toLowerCase();
+  if (!lo || lo === 'all' || lo === 'auto') return allFiles.slice();
+  const exact = allFiles.filter(function (f) { return f.toLowerCase() === lo; });
+  if (exact.length) return exact;
+  const byBase = allFiles.filter(function (f) {
+    const base = f.split('/').pop().toLowerCase();
+    const stem = base.replace(/\.[^.]+$/, '');
+    return lo === base || lo === stem || f.toLowerCase().endsWith('/' + lo) || f.toLowerCase().endsWith('/' + lo + '.js');
+  });
+  return byBase;
 }
-const SHARED_SYMS = ['buyTop', 'sellTop', 'buy2', 'sell2', 'lockPct', 'LOCK_MIN_PCT', 'LOCK_SLOTS', 'evalSignalPlan', 'ssBounds', 'ssRow', 'handleControl', 'getSnapshot', 'payouts', 'consoleLogs'];
-// server paths and shared contract symbols that the page also uses (a change on one side usually needs the other side too)
-function devLinks(chunks) {
-  const re = /['"`](\/[A-Za-z][\w\-./]*)['"`]/g;
-  const map = {};
-  chunks.forEach(function (c) {
-    const side = c.file.indexOf('public/') === 0 ? 'page' : (/\.js$/i.test(c.file) ? 'server' : '');
-    if (!side) return;
-    let m;
-    re.lastIndex = 0;
-    while ((m = re.exec(c.t))) {
-      const e = map[m[1]] || (map[m[1]] = { server: {}, page: {} });
-      e[side]['@part' + c.n] = 1;
+
+function devKnownTag(t) {
+  const name = String(t || '').replace(/^@/, '').replace(/[.,;:!?)]+$/, '');
+  const lo = name.toLowerCase();
+  if (!lo || lo === 'all' || lo === 'auto') return true;
+  return resolveTagToFiles(name, Object.keys(devWorkspace)).length > 0;
+}
+
+const DOMAIN_RULES = [
+  { re: /\b(chart|canvas|tcpro|tc\b|pro\b|zoom|pan|crosshair|candle|plot|axis|gridline|redraw|price\s*line|marker)\b/i, files: ['public/js/chart.js', 'public/js/state.js', 'public/css/app.css'] },
+  { re: /\b(css|style|color|colour|theme|font|border|radius|layout|height|width|padding|margin|mobile|responsive|ui|look|design|background|dark|light|hide|show|overlap)\b/i, files: ['public/css/app.css', 'public/index.html'] },
+  { re: /\b(table|row|rows|peak|peaks|rev\b|mom\b|badge|hit\s*soon|missed|broker|olymp|quotex|pocket|copy|signal\s*list|age|eta)\b/i, files: ['public/js/tables-broker.js', 'public/js/worker-scanner.js', 'engine.js'] },
+  { re: /\b(scan|scanner|worker|cycle|minc|maxc|scanint|ssmin|r0|r0only|session|streak|rank|champion|_champplan|lock|pct|winrate|signal)\b/i, files: ['engine.js', 'public/js/worker-scanner.js', 'public/js/tables-broker.js', 'settings.js'] },
+  { re: /\b(autotrade|auto\s*trade|trade|trader|stake|amount|balance|profit|loss|maxloss|mindur|minduration|buy|call|put|contract|pnl|day\s*history|atpanel|atday|atlive)\b/i, files: ['autotrade.js', 'public/js/autotrade-ui.js', 'settings.js', 'src/http-routes.js'] },
+  { re: /\b(bar|pill|rangepill|tradepill|control|drag|reorder|inline|pairs?\s*modal|admin\s*key|button|toolbar|mergebar)\b/i, files: ['public/js/control-bar.js', 'public/css/app.css', 'public/js/admin-fetch.js', 'settings.js', 'src/http-routes.js'] },
+  { re: /\b(setting|settings|default|defaults|botsettings|firebase|reset|schema|persist)\b/i, files: ['settings.js', 'botsettings.js', 'src/http-routes.js', 'public/js/control-bar.js'] },
+  { re: /\b(tick|ticks|batch|delta|sync|poll|state|rollover|buffer|preroll|pre-roll|seq|bootoverlay)\b/i, files: ['src/tick-store.js', 'src/http-routes.js', 'public/js/sync-client.js', 'public/js/state.js'] },
+  { re: /\b(backfill|gap|gaps|ticks_history|history\s*fetch|chunk|retry)\b/i, files: ['src/backfill.js', 'src/tick-store.js', 'src/market-hours.js'] },
+  { re: /\b(ws|websocket|live\s*feed|deriv|reconnect|subscribe|ping|socket)\b/i, files: ['src/live-feed.js', 'src/constants.js', 'src/market-hours.js'] },
+  { re: /\b(fx|forex|metal|gold|xau|xag|holiday|weekend|closed|market\s*hours)\b/i, files: ['src/market-hours.js', 'src/constants.js'] },
+  { re: /\b(monitor|status|cpu|ram|rss|lag|uptime|events?)\b/i, files: ['src/monitor-page.js', 'src/http-routes.js', 'src/tick-store.js'] },
+  { re: /\b(http|route|routes|endpoint|server|port|static|gzip|etag|cors|startup|shutdown|redirect|dev)\b/i, files: ['src/http-routes.js', 'server.js'] }
+];
+
+const PARITY_PAIRS = [
+  ['engine.js', 'public/js/worker-scanner.js'],
+  ['autotrade.js', 'public/js/autotrade-ui.js'],
+  ['settings.js', 'public/js/control-bar.js'],
+  ['src/http-routes.js', 'public/js/sync-client.js']
+];
+
+const STOP_WORDS = {
+  the: 1, and: 1, for: 1, with: 1, that: 1, this: 1, from: 1, into: 1, your: 1, our: 1,
+  have: 1, has: 1, had: 1, are: 1, was: 1, were: 1, will: 1, would: 1, should: 1, could: 1,
+  make: 1, fix: 1, add: 1, change: 1, update: 1, remove: 1, delete: 1, please: 1, want: 1,
+  need: 1, only: 1, when: 1, where: 1, what: 1, how: 1, why: 1, also: 1, just: 1, like: 1,
+  more: 1, less: 1, some: 1, all: 1, any: 1, not: 1, but: 1, can: 1, get: 1, set: 1, use: 1,
+  file: 1, files: 1, code: 1, modular: 1, patch: 1, bot: 1
+};
+
+function selectFilesForPrompt(instruction, ws, flags) {
+  flags = flags || {};
+  const allFiles = sortFiles(Object.keys(ws || {}));
+  if (!allFiles.length) return [];
+  const text = String(instruction || '').trim();
+  if (!text) return allFiles;
+
+  const tags = fileTags(text);
+  if (tags.some(function (t) { const lo = t.toLowerCase(); return lo === 'all' || lo === 'auto'; })) {
+    return allFiles;
+  }
+
+  const explicit = [];
+  function addExplicit(f) {
+    if (f && ws[f] != null && explicit.indexOf(f) < 0) explicit.push(f);
+  }
+
+  // 1. Explicit @file tags
+  tags.forEach(function (t) {
+    resolveTagToFiles(t, allFiles).forEach(addExplicit);
+  });
+
+  // 2. Plain filename / path mentions inside prompt text (e.g. "chart.js", "src/http-routes.js", "app.css")
+  const loText = text.toLowerCase();
+  allFiles.forEach(function (f) {
+    const fLo = f.toLowerCase();
+    const base = fLo.split('/').pop();
+    if (loText.indexOf(fLo) >= 0 || loText.indexOf(base) >= 0) addExplicit(f);
+  });
+
+  // If this is a delta follow-up (AI requested specific @file(s)) or prompt is ONLY @file tags, return exact matches
+  const stripped = text.replace(/@[\w./$-]+/g, ' ').trim();
+  if (explicit.length && (flags.delta === true || !stripped)) {
+    return sortFiles(explicit);
+  }
+
+  // 3. Score every file by domain rules + exact identifier/route/CSS-selector hits + keyword matches
+  const scores = {};
+  allFiles.forEach(function (f) { scores[f] = 0; });
+  explicit.forEach(function (f) { scores[f] += 100; });
+
+  DOMAIN_RULES.forEach(function (rule) {
+    if (rule.re.test(text)) {
+      rule.files.forEach(function (f, idx) {
+        if (f in scores) scores[f] += (24 - idx * 3);
+      });
     }
-    SHARED_SYMS.forEach(function (sym) {
-      if (new RegExp('\\b' + sym + '\\b').test(c.t)) {
-        const e = map[sym] || (map[sym] = { server: {}, page: {} });
-        e[side]['@part' + c.n] = 1;
+  });
+
+  const exactTokens = (text.match(/(?:\/[a-z][\w-]*|[#.][A-Za-z_][\w-]*|\b[A-Za-z_][\w$]{2,}\b)/g) || [])
+    .filter(function (tok, i, arr) { return arr.indexOf(tok) === i && !STOP_WORDS[tok.toLowerCase()]; })
+    .slice(0, 24);
+
+  allFiles.forEach(function (f) {
+    const body = ws[f] || '';
+    const bodyLo = body.toLowerCase();
+    exactTokens.forEach(function (tok) {
+      const tLo = tok.toLowerCase();
+      if (tok.charAt(0) === '/' || tok.charAt(0) === '#' || tok.charAt(0) === '.' || /[A-Z_]/.test(tok)) {
+        if (body.indexOf(tok) >= 0) scores[f] += 14;
+        else if (bodyLo.indexOf(tLo) >= 0) scores[f] += 6;
+      } else if (tLo.length >= 4 && bodyLo.indexOf(tLo) >= 0) {
+        scores[f] += 4;
       }
     });
   });
-  return Object.keys(map).filter(function (p) { return Object.keys(map[p].server).length && Object.keys(map[p].page).length; }).slice(0, 20).map(function (p) {
-    const cut = function (o) { const k = Object.keys(o); return k.slice(0, 5).join(' ') + (k.length > 5 ? ' +' + (k.length - 5) : ''); };
-    return p + '  server: ' + cut(map[p].server) + '  page: ' + cut(map[p].page);
+
+  // 4. Pick explicit files first, then highest-scoring modular files within budget
+  const picked = explicit.slice();
+  let totalChars = picked.reduce(function (sum, f) { return sum + (ws[f] ? ws[f].length : 0); }, 0);
+
+  const ranked = allFiles
+    .filter(function (f) { return picked.indexOf(f) < 0 && scores[f] > 0; })
+    .sort(function (a, b) { return scores[b] - scores[a] || (ws[a].length - ws[b].length); });
+
+  for (let i = 0; i < ranked.length; i++) {
+    const f = ranked[i];
+    if (picked.length >= MAX_DIRECT_FILES) break;
+    const len = ws[f].length;
+    if (picked.length > 0 && totalChars + len > MAX_DIRECT_CHARS) continue;
+    picked.push(f);
+    totalChars += len;
+  }
+
+  // 5. Dual-end parity auto-pairing: if one end of a shared pair is selected, bring its counterpart along
+  PARITY_PAIRS.forEach(function (pair) {
+    const a = pair[0], b = pair[1];
+    if (!(a in ws) || !(b in ws)) return;
+    const hasA = picked.indexOf(a) >= 0, hasB = picked.indexOf(b) >= 0;
+    if (hasA && !hasB && totalChars + ws[b].length <= MAX_DIRECT_CHARS + 35000) {
+      picked.push(b); totalChars += ws[b].length;
+    } else if (hasB && !hasA && totalChars + ws[a].length <= MAX_DIRECT_CHARS + 35000) {
+      picked.push(a); totalChars += ws[a].length;
+    }
   });
+
+  // 6. Fallback if prompt had no recognizable keywords: attach core modular files directly (never INDEX MODE)
+  if (!picked.length) {
+    const core = ['server.js', 'src/http-routes.js', 'public/index.html', 'public/css/app.css', 'public/js/state.js', 'public/js/tables-broker.js', 'public/js/chart.js'];
+    core.forEach(function (f) {
+      if (f in ws && picked.indexOf(f) < 0 && totalChars + ws[f].length <= MAX_DIRECT_CHARS) {
+        picked.push(f); totalChars += ws[f].length;
+      }
+    });
+    if (!picked.length) return allFiles.slice(0, MAX_DIRECT_FILES);
+  }
+
+  return sortFiles(picked);
 }
-function devExtras(idx, instruction, links) {
+
+function selectFilesForOld(oldCode, ws) {
+  const allFiles = sortFiles(Object.keys(ws || {}));
+  const want = String(oldCode || '').split('\n')
+    .map(function (l) { return l.trim(); })
+    .filter(function (l, i, a) { return l.length >= 10 && a.indexOf(l) === i; })
+    .sort(function (a, b) { return b.length - a.length; })
+    .slice(0, 12);
+  if (!want.length) return [];
+  return allFiles
+    .map(function (f) { return { f: f, s: want.filter(function (l) { return ws[f].indexOf(l) >= 0; }).length }; })
+    .filter(function (x) { return x.s > 0; })
+    .sort(function (a, b) { return b.s - a.s; })
+    .slice(0, 3)
+    .map(function (x) { return x.f; });
+}
+
+function formatDirectSource(selected, ws) {
+  const allFiles = sortFiles(Object.keys(ws || {}));
+  const sel = sortFiles((selected || []).filter(function (f) { return ws && ws[f] != null; }));
+  if (!sel.length) return '(no project files)';
+  let out = 'DIRECT MODULAR CODE (' + sel.length + ' of ' + allFiles.length + ' files attached in full — patch directly in one pass):\n\n';
+  out += sel.map(function (f) { return '==== FILE: ' + f + ' ====\n' + ws[f]; }).join('\n\n');
+  const rest = allFiles.filter(function (f) { return sel.indexOf(f) < 0; });
+  if (rest.length) {
+    out += '\n\nOTHER MODULAR FILES (not attached):\n' + rest.map(function (f) { return fileSummary(f, ws[f]); }).join('\n');
+    out += '\nIf you need one of these files before patching, reply with ONLY its @filepath (e.g. @' + rest[0] + ') and NO patch.';
+  }
+  return out;
+}
+
+function devFmtErr(e) {
+  let s = '- ' + String(e.m || e.message || '').slice(0, 300);
+  if (e.f) s += ' [' + e.f + (e.l ? ':' + e.l + (e.c ? ':' + e.c : '') : '') + ']';
+  return s;
+}
+
+const SHARED_SYMS = ['buyTop', 'sellTop', 'buy2', 'sell2', 'lockPct', 'LOCK_MIN_PCT', 'LOCK_SLOTS', 'evalSignalPlan', 'ssBounds', 'ssRow', 'handleControl', 'getSnapshot', 'payouts', 'consoleLogs', '_champPlan', '_lsWorkerMain'];
+// server paths and shared contract symbols that both backend and frontend modules use
+function devLinks(ws) {
+  const re = /['"`](\/[A-Za-z][\w\-./]*)['"`]/g;
+  const map = {};
+  sortFiles(Object.keys(ws || {})).forEach(function (f) {
+    const side = f.indexOf('public/') === 0 ? 'page' : (/\.js$/i.test(f) ? 'server' : '');
+    if (!side) return;
+    const t = ws[f] || '';
+    let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(t))) {
+      const e = map[m[1]] || (map[m[1]] = { server: {}, page: {} });
+      e[side][f] = 1;
+    }
+    SHARED_SYMS.forEach(function (sym) {
+      if (new RegExp('\\b' + sym + '\\b').test(t)) {
+        const e = map[sym] || (map[sym] = { server: {}, page: {} });
+        e[side][f] = 1;
+      }
+    });
+  });
+  return Object.keys(map)
+    .filter(function (p) { return Object.keys(map[p].server).length && Object.keys(map[p].page).length; })
+    .slice(0, 20)
+    .map(function (p) {
+      const cut = function (o) { const k = Object.keys(o); return k.slice(0, 4).join(', ') + (k.length > 4 ? ' +' + (k.length - 4) : ''); };
+      return p + '  server: ' + cut(map[p].server) + '  page: ' + cut(map[p].page);
+    });
+}
+
+function devExtras(instruction, links) {
   const out = [];
   if (links && links.length) out.push('CROSS-FILE LINKS (paths and shared symbols used by both server and page):\n' + links.join('\n'));
-  if (!idx && devHist && devHist.undo && devHist.undo.length) out.push('RECENT PATCHES (oldest first):\n' + devHist.undo.slice(-3).map(function (e) { return '- ' + e.label; }).join('\n'));
-  if (CLIENT_ERRS.length) { const ch = buildChunks(); out.push('ERRORS SEEN IN THE PREVIEW:\n' + CLIENT_ERRS.map(function (e) { return devFmtErr(e, ch); }).join('\n')); }
+  if (devHist && devHist.undo && devHist.undo.length) out.push('RECENT PATCHES (oldest first):\n' + devHist.undo.slice(-3).map(function (e) { return '- ' + e.label; }).join('\n'));
+  if (CLIENT_ERRS.length) out.push('ERRORS SEEN IN THE PREVIEW:\n' + CLIENT_ERRS.map(function (e) { return devFmtErr(e); }).join('\n'));
   return out;
 }
 
@@ -733,14 +868,17 @@ let busy = false;
 function patchErrorReport(msg) {
   let r = 'PATCH ERROR: your last patch was NOT applied and nothing was changed (all blocks are applied together or not at all).\n\nError: ' + msg;
   if (/^(Block \d+ of \d+ failed: )?(Chunk not found|Ambiguous|Low confidence)/.test(msg) && devFailOld) {
-    try { r += '\n\nCURRENT CODE (copy the OLD text from here exactly):\n\n' + liteSource(devFailOld); } catch (e) { /* ignore */ }
+    try {
+      const hitFiles = selectFilesForOld(devFailOld, devWorkspace);
+      if (hitFiles.length) r += '\n\nCURRENT CODE (copy the OLD text from here exactly):\n\n' + formatDirectSource(hitFiles, devWorkspace);
+    } catch (e) { /* ignore */ }
   }
   if (/PARITY GUARD/.test(msg)) {
     try {
-      const ch = buildChunks();
-      if (ch.length) {
-        r += '\n\nPROJECT PARTS MAP (if you need the missing side first, reply with ONLY its @partN names and NO patch; otherwise send ONE patch updating BOTH backend and frontend):\n' + outline(ch);
-        const lnk = devLinks(ch);
+      const allF = sortFiles(Object.keys(devWorkspace));
+      if (allF.length) {
+        r += '\n\nMODULAR FILES MAP (if you need the missing side first, reply with ONLY its @filepath and NO patch; otherwise send ONE patch updating BOTH backend and frontend):\n' + allF.map(function (f) { return fileSummary(f, devWorkspace[f]); }).join('\n');
+        const lnk = devLinks(devWorkspace);
         if (lnk.length) r += '\n\nCROSS-FILE LINKS:\n' + lnk.join('\n');
       }
     } catch (e) { /* ignore */ }
@@ -963,59 +1101,54 @@ async function stepHistory(mode, force) {
   return { ok: true, label: en.label, kind: next.kind, note: next.note };
 }
 
-// ---------- payload (index / lite / full, same decision logic as EXT OS devMakePayload) ----------
+// ---------- payload (Direct Modular Mode: pastes needed full files directly, NEVER INDEX MODE / @parts) ----------
 function makePayload(instruction, flags, errors) {
   flags = flags || {};
   CLIENT_ERRS = Array.isArray(errors) ? errors.slice(0, 6) : [];
   devWorkspace = scanWorkspace().ws;
   devHist = histView();
-  const wantUser = flags.user !== false, wantSuper = flags.prompt !== false, wantSource = flags.source !== false, wantLite = flags.lite !== false;
+  const wantUser = flags.user !== false, wantSuper = flags.prompt !== false, wantSource = flags.source !== false;
   if (!Object.keys(devWorkspace).length && wantSource) return { ok: false, error: 'No project files found.' };
-  const parts = [];
-  const tg = liteTags(instruction || '');
-  const isAuto = tg.indexOf('auto') >= 0;
-  const hasTags = tg.filter(function (x) { return x !== 'auto'; }).length > 0;
-  const chunks = (wantSource && wantLite) ? liteBuild() : [];
-  const big = chunks.length > 0;
-  const idx = !!(big && wantUser && instruction && !hasTags && !isAuto);
-  if (wantSuper && !idx) parts.push(SUPER_PROMPT);
-  if (wantUser && instruction) parts.push('User Instruction: ' + instruction);
+  const outParts = [];
+  const tg = fileTags(instruction || '');
+  const hasTags = tg.length > 0;
+  const selected = wantSource ? selectFilesForPrompt(instruction || '', devWorkspace, flags) : [];
+  if (wantSuper) outParts.push(SUPER_PROMPT);
+  if (wantUser && instruction) outParts.push('User Instruction: ' + instruction);
   if (wantSource) {
-    if (idx) parts.push(liteIndex(instruction));
-    else if (big) parts.push(liteSource(instruction || ''));
-    else {
-      let all = '';
-      Object.keys(devWorkspace).forEach(function (f) { all += '==== FILE: ' + f + ' ====\n' + devWorkspace[f] + '\n\n'; });
-      parts.push(all.trim());
+    outParts.push(formatDirectSource(selected, devWorkspace));
+    if (flags.delta !== true) {
+      devExtras(instruction, devLinks(devWorkspace)).forEach(function (x) { if (x) outParts.push(x); });
     }
-    devExtras(idx, instruction, chunks.length ? devLinks(chunks) : []).forEach(function (x) { if (x) parts.push(x); });
   }
-  if (!parts.length) return { ok: false, error: 'Nothing to copy.' };
-  return { ok: true, text: parts.join('\n\n'), idx: idx, big: big, hasTags: hasTags || isAuto };
+  if (!outParts.length) return { ok: false, error: 'Nothing to copy.' };
+  return { ok: true, text: outParts.join('\n\n'), idx: false, big: false, hasTags: hasTags, files: selected };
 }
 function classify(text) {
   text = String(text || '');
-  if (/Surgery Scenarios|^\s*(LITE MODE|INDEX MODE|RUNTIME ERROR|PATCH ERROR)/.test(text)) return { kind: 'other' };
+  if (/Surgery Scenarios|^\s*(DIRECT MODULAR CODE|RUNTIME ERROR|PATCH ERROR)/.test(text)) return { kind: 'other' };
   if (text.indexOf(DEV_SPLIT) >= 0) return { kind: 'patch' };
-  if (!text.trim() || text.length > 4000 || /^\s*PATCH ERROR/.test(text) || /LITE MODE|INDEX MODE|Surgery Scenarios|RUNTIME ERROR/.test(text)) return { kind: 'other' };
+  if (!text.trim() || text.length > 4000 || /^\s*PATCH ERROR/.test(text) || /DIRECT MODULAR CODE|Surgery Scenarios|RUNTIME ERROR/.test(text)) return { kind: 'other' };
   devWorkspace = scanWorkspace().ws;
-  const found = (text.match(/@[\w$-]+/g) || []).filter(function (t, i, a) { return a.indexOf(t) === i && devKnownTag(t); });
+  const found = (text.match(/@[\w./$-]+/g) || [])
+    .map(function (t) { return t.replace(/[.,;:!?)]+$/, ''); })
+    .filter(function (t, i, a) { return a.indexOf(t) === i && devKnownTag(t); });
   if (!found.length) return { kind: 'other' };
-  return { kind: 'tags', tags: found, req: text.replace(/@[\w$-]+/g, ' ').replace(/\s+/g, ' ').trim() };
+  return { kind: 'tags', tags: found, req: text.replace(/@[\w./$-]+/g, ' ').replace(/\s+/g, ' ').trim() };
 }
 function runtimeReport(errors) {
   devWorkspace = scanWorkspace().ws;
   CLIENT_ERRS = (Array.isArray(errors) ? errors : []).slice(0, 5);
   if (!CLIENT_ERRS.length) return { ok: false, error: 'No errors recorded.' };
-  const chunks = liteBuild();
-  const txt = CLIENT_ERRS.map(function (e) { return devFmtErr(e, chunks); }).join('\n');
+  const txt = CLIENT_ERRS.map(function (e) { return devFmtErr(e); }).join('\n');
   let extra = '';
   const e1 = CLIENT_ERRS[0];
-  const hit = chunks.filter(function (ch) { return ch.file === e1.f && e1.l >= ch.s && e1.l <= ch.e; })[0];
-  if (hit) extra = '=== PART ' + hit.n + ' ' + hit.file + ' (lines ' + hit.s + '-' + hit.e + ') ===\n' + hit.t;
+  if (e1 && e1.f && devWorkspace[e1.f] != null) {
+    extra = '==== FILE: ' + e1.f + ' ====\n' + devWorkspace[e1.f];
+  }
   return {
     ok: true,
-    text: 'RUNTIME ERROR after your last patch: the patch was applied and saved, but the page now throws.\n\n' + txt + '\n\n' + (extra ? 'CODE AROUND THE ERROR:\n\n' + extra + '\n\n' : '') +
+    text: 'RUNTIME ERROR after your last patch: the patch was applied and saved, but the page now throws.\n\n' + txt + '\n\n' + (extra ? 'FILE WITH THE ERROR:\n\n' + extra + '\n\n' : '') +
       'Find the cause and resend a corrected patch in the same format: the WHOLE patch in ONE fenced code block (==== FILE: name ==== header, OLD' + DEV_SPLIT + 'NEW, no prose inside the fence), plus at most one plain sentence before the fence naming the confirmed cause. Nothing after the fence.'
   };
 }
@@ -1035,7 +1168,7 @@ async function gh(method, p, body) {
   return data;
 }
 function blobSha(buf) { return crypto.createHash('sha1').update(Buffer.concat([Buffer.from('blob ' + buf.length + '\0'), buf])).digest('hex'); }
-const PUSH_BASE = ['server.js', 'scanner.js', 'trader.js', 'settings.js', 'package.json', 'package-lock.json', 'public/index.html', 'public/dev.html', 'devpatch.js', 'supervisor.js', 'start.bat', 'start.sh', 'README.md', 'DEVPATCH.md', '.gitignore'];
+const PUSH_BASE = ['server.js', 'engine.js', 'autotrade.js', 'settings.js', 'botsettings.js', 'package.json', 'package-lock.json', 'public/index.html', 'public/dev.html', 'devpatch.js', 'supervisor.js', 'start.bat', 'start.sh', 'README.md', 'DEVPATCH.md', '.gitignore'];
 
 async function pushToGitHub() {
   if (!ghReady()) throw new Error('GitHub is not configured: set GH_TOKEN and GH_REPO (owner/repo) in the environment.');
@@ -1261,6 +1394,6 @@ function attach(httpMod) {
 module.exports = {
   attach: attach,
   handle: function (req, res, pathname) { return handle(req, res, pathname); },
-  _test: { parseAllBlocks: parseAllBlocks, scanWorkspace: scanWorkspace, makePayload: makePayload, syntaxProblem: syntaxProblem, parityProblem: parityProblem, classify: classify, bootCanary: bootCanary, applyPatch: applyPatch }
+  _test: { parseAllBlocks: parseAllBlocks, scanWorkspace: scanWorkspace, selectFilesForPrompt: selectFilesForPrompt, makePayload: makePayload, syntaxProblem: syntaxProblem, parityProblem: parityProblem, classify: classify, bootCanary: bootCanary, applyPatch: applyPatch }
 };
 // ===== END OF PART 2 (devpatch_part2.js) =====
