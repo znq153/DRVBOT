@@ -20,6 +20,18 @@
   #pop { position:fixed; right:8px; bottom:calc(var(--bar) + 8px); width:min(560px,calc(100vw - 16px)); padding:8px; background:var(--bg); border:1px solid #fff; border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,.5); z-index:30; display:none; }
   #pop pre { margin:6px 0 0; max-height:42vh; overflow:auto; white-space:pre-wrap; word-break:break-word; user-select:text; font:12px/1.4 ui-monospace,Menlo,Consolas,monospace; }
   #pop .h { display:flex; gap:6px; align-items:center; } #pop .h b { flex:1; }
+  #keyPop { position:fixed; right:8px; bottom:42px; width:min(340px,calc(100vw - 16px)); padding:10px 12px; background:#000432; color:#fff; border:1px solid #fff; border-radius:12px; box-shadow:0 10px 28px rgba(0,0,0,.65); z-index:40; display:none; flex-direction:column; gap:7px; font:500 11px system-ui,-apple-system,sans-serif; }
+  #keyPop.show { display:flex; }
+  #keyPop .kh { display:flex; align-items:center; justify-content:space-between; font-weight:700; font-size:12px; }
+  #keyPop .kx { width:24px; min-width:24px; height:24px; padding:0; border-radius:6px; border:1px solid rgba(255,255,255,.5); font-size:11px; }
+  #keyPop label { display:flex; flex-direction:column; gap:3px; font-size:10px; opacity:.92; }
+  #keyPop input { width:100%; height:28px; padding:0 8px; border-radius:6px; border:1px solid rgba(255,255,255,.55); background:rgba(255,255,255,.08); color:#fff; font:11px ui-monospace,Menlo,Consolas,monospace; outline:none; }
+  #keyPop .kr { display:flex; gap:6px; }
+  #keyPop .kr label { flex:1 1 0; min-width:0; }
+  #keyPop .ka { display:flex; gap:6px; margin-top:2px; }
+  #keyPop .ka button { flex:1 1 0; height:28px; border-radius:7px; font:700 11px system-ui,sans-serif; }
+  #keyPop .ka button.pri { background:#00ff85; color:#000432; border-color:#00ff85; }
+  #keyPop .km { font-size:10.5px; min-height:14px; color:#ffd400; word-break:break-word; }
 
   /* Full-app visual flash banner (uses #flash so index.html #toast overrides never affect it) */
   #flash {
@@ -85,13 +97,14 @@
 <iframe id="app" src="/" title="dashboard preview"></iframe>
 <div id="bar">
   <div class="row">
-    <input id="ins" type="text" placeholder="What should change? (add @part3 / @name to pick parts)" aria-label="AI instructions">
-    <button id="bPay" title="Copy the prompt payload (index or lite parts). Later rounds send only the new parts. Shift+click = full payload again (new AI chat)">&#9650;</button>
+    <input id="ins" type="text" placeholder="What should change? (optional @file.js)" aria-label="AI instructions">
+    <button id="bPay" title="Copy direct modular payload for this prompt. Shift+click = force full prompt again">&#9650;</button>
     <button id="bAuto" title="Auto mode: watches the clipboard (page must be focused)">&#9889;</button>
     <button id="bApply" title="Apply the patch from the clipboard">&#8984;</button>
     <button id="bUndo" title="Undo" disabled>&#8630;</button>
     <button id="bRedo" title="Redo" disabled>&#8631;</button>
-    <button id="bPush" title="Push changed files to GitHub in one commit">&#11014;</button>
+    <button id="bKey" title="Set GitHub Token, Repo & Branch (saves & syncs with Firebase)">&#128273;</button>
+    <button id="bPush" title="Push changed files to GitHub in one commit (Shift+click = edit token)">&#11014;</button>
     <button id="bMark" title="Mark the running version as stable">&#10004;</button>
     <button id="bRestore" title="Restore the stable version (new commit)">&#10226;</button>
     <button id="bRestart" title="Restart the server (local, supervised)">&#128260;</button>
@@ -102,6 +115,19 @@
 </div>
 <div id="flash" data-tone="info" aria-live="polite"><div id="flashBox"><div id="flashTitle"></div><div id="flashSub"></div></div></div>
 <div id="pop"><div class="h"><b id="popT"></b><button id="popC">Copy</button><button id="popX">&#10005;</button></div><pre id="popP"></pre></div>
+<div id="keyPop">
+  <div class="kh"><span>&#128273; Bot GitHub Token &amp; Repo</span><button id="kClose" class="kx" type="button">&#10005;</button></div>
+  <label><span>GitHub Token (contents: write)</span><input id="kTok" type="password" placeholder="github_pat_... (blank = keep saved)" autocomplete="off" spellcheck="false"></label>
+  <div class="kr">
+    <label><span>Bot Repo (owner/repo)</span><input id="kRepo" type="text" placeholder="888znq/FFT" autocomplete="off" spellcheck="false"></label>
+    <label><span>Branch</span><input id="kBranch" type="text" placeholder="main" autocomplete="off" spellcheck="false"></label>
+  </div>
+  <div class="ka">
+    <button id="kSave" class="pri" type="button">Save &amp; Verify</button>
+    <button id="kSync" type="button">Sync Firebase</button>
+  </div>
+  <div id="kMsg" class="km">Syncs with Firebase (splitView/keys.json) &amp; verifies live with GitHub.</div>
+</div>
 <script>
 (function () {
   'use strict';
@@ -197,7 +223,8 @@
     var ap = (s.autoPush && s.gh && s.gh.configured) ? ' | AUTO-PUSH' : '';
     $('status').textContent = s.mode.toUpperCase() + ' | up ' + up + (s.commit ? ' | ' + s.commit.slice(0, 7) : '') + ' | undo ' + s.undoCount + ' redo ' + s.redoCount + ' | ' + (s.gh.configured ? s.gh.repo + '@' + s.gh.branch : 'GitHub not set') + (S.auto ? ' | AUTO' : '') + ap;
     $('bUndo').disabled = !s.undoCount; $('bRedo').disabled = !s.redoCount;
-    $('bPush').disabled = !s.gh.configured; $('bMark').disabled = !s.gh.configured; $('bRestore').disabled = !s.gh.configured;
+    $('bPush').disabled = false; $('bMark').disabled = !s.gh.configured; $('bRestore').disabled = !s.gh.configured;
+    $('bKey').classList.toggle('on', !!(s.gh && s.gh.configured));
     $('bRestart').disabled = !s.canRestart;
     $('bAuto').classList.toggle('on', S.auto);
     if (s.lastError) { flash('AUTO-ROLLBACK', 'Server crashed after patch — reverted automatically', 'err', 4500); pop('AUTO-ROLLBACK', s.lastError.msg); api('ackerror'); }
@@ -219,7 +246,7 @@
 
   async function doPayload(ev) {
     var ins = $('ins').value.trim();
-    var typed = (ins.match(/@[\w$-]+/g) || []).filter(function (t) { return t.toLowerCase() !== '@auto'; });
+    var typed = (ins.match(/@[\w./$-]+/g) || []).filter(function (t) { return t.toLowerCase() !== '@auto'; });
     var force = !!(ev && ev.shiftKey);   // Shift + click = full payload again (use it when you start a NEW AI chat)
     var fresh = typed.filter(function (t) { return S.sent.indexOf(t) < 0; });
     var followUp = !force && S.sent.length > 0 && typed.length > 0;
@@ -236,7 +263,7 @@
     } else {
       flash('PAYLOAD COPIED', typed.length ? typed.join(' ') : 'Full prompt ready to paste into AI', 'info', 2200);
     }
-    if (r.hasTags) $('ins').value = $('ins').value.replace(/\s*@[\w$-]+/g, '').trim();
+    if (r.hasTags) $('ins').value = $('ins').value.replace(/\s*@[\w./$-]+/g, '').trim();
     if (r.idx && S.auto) { setReq(ins); S.tags = []; S.sent = []; } else if (!r.hasTags) { setReq(''); S.tags = []; S.sent = []; }
     else addSent(typed);
     setTries(0);
@@ -348,7 +375,82 @@
   $('bAuto').onclick = function () { S.auto = !S.auto; S.seen = null; try { sessionStorage.setItem('dp-auto', S.auto ? '1' : '0'); } catch (e) {} $('bAuto').classList.toggle('on', S.auto); flash(S.auto ? 'AUTO MODE ON' : 'AUTO MODE OFF', S.auto ? 'Watching clipboard for AI replies' : 'Manual apply mode', S.auto ? 'ok' : 'warn', 1800); refresh(); };
   $('bUndo').onclick = function () { step('undo'); };
   $('bRedo').onclick = function () { step('redo'); };
-  $('bPush').onclick = function () { flash('PUSHING TO GITHUB', 'Comparing files & creating commit...', 'warn', 8000); simple('push', {}, 'Pushed', $('bPush')); };
+  function setKeyMsg(txt, kind) {
+    var el = $('kMsg');
+    if (!el) return;
+    el.textContent = txt;
+    el.style.color = kind === 'err' ? '#ff6b6b' : (kind === 'ok' ? '#00ff85' : '#ffd400');
+  }
+  async function openKeyPop(msg, kind) {
+    var kp = $('keyPop');
+    if (!kp) return;
+    kp.classList.add('show');
+    var r = await api('keys', { action: 'get' });
+    if (r && r.ok && r.gh) {
+      $('kRepo').value = r.gh.repo || '888znq/FFT';
+      $('kBranch').value = r.gh.branch || 'main';
+      $('kTok').value = '';
+      $('kTok').placeholder = r.gh.hasToken ? ('Saved: ' + (r.gh.tokenHint || '****') + ' (enter new to replace)') : 'github_pat_...';
+      if (!msg) setKeyMsg(r.gh.configured ? ('Current: ' + r.gh.repo + '@' + r.gh.branch) : 'Enter GitHub token & repo, or tap Sync Firebase.', r.gh.configured ? 'ok' : 'wait');
+    }
+    if (msg) setKeyMsg(msg, kind || 'wait');
+    setTimeout(function () { try { $('kTok').focus(); } catch (e) {} }, 30);
+  }
+  function closeKeyPop() { var kp = $('keyPop'); if (kp) kp.classList.remove('show'); }
+  $('bKey').onclick = function () {
+    var kp = $('keyPop');
+    if (kp && kp.classList.contains('show')) closeKeyPop();
+    else openKeyPop();
+  };
+  $('kClose').onclick = closeKeyPop;
+  $('kSave').onclick = async function () {
+    var btn = $('kSave');
+    btn.disabled = true;
+    setKeyMsg('Verifying with GitHub & saving to Firebase...', 'wait');
+    var r = await api('keys', { action: 'save', ghToken: $('kTok').value.trim(), repo: $('kRepo').value.trim(), branch: $('kBranch').value.trim() });
+    btn.disabled = false;
+    if (r && r.ok) {
+      setKeyMsg(r.msg || 'Saved & verified!', 'ok');
+      flash('GITHUB ARMED', r.msg || 'Saved & verified', 'ok', 2800);
+      await refresh();
+      setTimeout(closeKeyPop, 900);
+    } else {
+      setKeyMsg((r && r.error) || 'Failed to verify token.', 'err');
+      flash('KEY VERIFY FAILED', (r && r.error) || 'Invalid token/repo', 'err', 3400);
+    }
+  };
+  $('kSync').onclick = async function () {
+    var btn = $('kSync');
+    btn.disabled = true;
+    setKeyMsg('Pulling keys from Firebase & verifying...', 'wait');
+    var r = await api('keys', { action: 'sync' });
+    btn.disabled = false;
+    if (r && r.ok) {
+      if (r.gh) { $('kRepo').value = r.gh.repo || ''; $('kBranch').value = r.gh.branch || 'main'; }
+      setKeyMsg(r.msg || 'Synced from Firebase!', 'ok');
+      flash('KEYS SYNCED', r.msg || 'Loaded from Firebase', 'ok', 2600);
+      await refresh();
+      setTimeout(closeKeyPop, 900);
+    } else {
+      setKeyMsg((r && r.error) || 'Firebase sync failed.', 'err');
+      flash('SYNC FAILED', (r && r.error) || 'Could not sync keys', 'err', 3200);
+    }
+  };
+  $('kTok').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('kSave').click(); });
+  $('kRepo').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('kSave').click(); });
+  $('kBranch').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('kSave').click(); });
+
+  $('bPush').onclick = async function (ev) {
+    if ((ev && ev.shiftKey) || !(S.st && S.st.gh && S.st.gh.configured)) {
+      openKeyPop('Save or sync your GitHub token & repo first.', 'wait');
+      return;
+    }
+    flash('PUSHING TO GITHUB', 'Comparing files & creating commit...', 'warn', 8000);
+    var r = await simple('push', {}, 'Pushed', $('bPush'));
+    if (r && !r.ok && /401|Bad credentials|not configured/i.test(String(r.error || ''))) {
+      openKeyPop('Token rejected (401). Paste a fresh token and tap Save & Verify.', 'err');
+    }
+  };
   $('bMark').onclick = function () { if (window.confirm('Mark the version that is running now as STABLE?')) simple('stable', { action: 'mark' }, 'Marked Stable', $('bMark')); };
   $('bRestore').onclick = function () { if (window.confirm('Restore the STABLE version?\n\nThis makes a new commit on the main branch (history is kept) and Render redeploys.')) simple('stable', { action: 'restore' }, 'Restored Stable', $('bRestore')); };
   $('bRestart').onclick = async function () { if (!window.confirm('Restart the server now?')) return; var prev = S.boot; var r = await api('restart'); if (r.ok) waitRestart(prev); else flash('RESTART FAILED', r.error || 'Failed', 'err', 3500); };
