@@ -20,6 +20,12 @@
   #pop { position:fixed; right:8px; bottom:calc(var(--bar) + 8px); width:min(560px,calc(100vw - 16px)); padding:8px; background:var(--bg); border:1px solid #fff; border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,.5); z-index:30; display:none; }
   #pop pre { margin:6px 0 0; max-height:42vh; overflow:auto; white-space:pre-wrap; word-break:break-word; user-select:text; font:12px/1.4 ui-monospace,Menlo,Consolas,monospace; }
   #pop .h { display:flex; gap:6px; align-items:center; } #pop .h b { flex:1; }
+  #pastePop { position:fixed; right:8px; bottom:calc(var(--bar) + 8px); width:min(560px,calc(100vw - 16px)); padding:10px; background:#000432; color:#fff; border:1px solid #fff; border-radius:12px; box-shadow:0 10px 28px rgba(0,0,0,.65); z-index:35; display:none; flex-direction:column; gap:6px; }
+  #pastePop.show { display:flex; }
+  #pastePop .ph { display:flex; align-items:center; justify-content:space-between; gap:6px; font-weight:700; font-size:12px; }
+  #pastePop textarea { width:100%; height:180px; resize:vertical; padding:8px; background:#0a0f5a; color:#fff; border:1px solid rgba(255,255,255,.65); border-radius:8px; font:11px/1.4 ui-monospace,Menlo,Consolas,monospace; outline:none; }
+  #pastePop .pa { display:flex; gap:6px; justify-content:flex-end; }
+  #pastePop .pa button.pri { background:#00ff85; color:#000432; border-color:#00ff85; font-weight:700; }
   #keyPop { position:fixed; right:8px; bottom:42px; width:min(340px,calc(100vw - 16px)); padding:10px 12px; background:#000432; color:#fff; border:1px solid #fff; border-radius:12px; box-shadow:0 10px 28px rgba(0,0,0,.65); z-index:40; display:none; flex-direction:column; gap:7px; font:500 11px system-ui,-apple-system,sans-serif; }
   #keyPop.show { display:flex; }
   #keyPop .kh { display:flex; align-items:center; justify-content:space-between; font-weight:700; font-size:12px; }
@@ -100,7 +106,7 @@
     <input id="ins" type="text" placeholder="What should change? (optional @file.js)" aria-label="AI instructions">
     <button id="bPay" title="Copy direct modular payload for this prompt. Shift+click = force full prompt again">&#9650;</button>
     <button id="bAuto" title="Auto mode: watches the clipboard (page must be focused)">&#9889;</button>
-    <button id="bApply" title="Apply the patch from the clipboard">&#8984;</button>
+    <button id="bApply" title="Apply patch from clipboard (Shift+click or empty clipboard = manual paste box)">&#8984;</button>
     <button id="bUndo" title="Undo" disabled>&#8630;</button>
     <button id="bRedo" title="Redo" disabled>&#8631;</button>
     <button id="bKey" title="Set GitHub Token, Repo & Branch (saves & syncs with Firebase)">&#128273;</button>
@@ -115,6 +121,14 @@
 </div>
 <div id="flash" data-tone="info" aria-live="polite"><div id="flashBox"><div id="flashTitle"></div><div id="flashSub"></div></div></div>
 <div id="pop"><div class="h"><b id="popT"></b><button id="popC">Copy</button><button id="popX">&#10005;</button></div><pre id="popP"></pre></div>
+<div id="pastePop">
+  <div class="ph"><span>&#8984; Manual Patch Apply</span><button id="pClose" type="button">&#10005;</button></div>
+  <textarea id="pBox" placeholder="Paste the AI Find-and-Replace patch here (with ==== FILE: ... ==== and ===SPLIT===)..."></textarea>
+  <div class="pa">
+    <button id="pClear" type="button">Clear</button>
+    <button id="pRun" class="pri" type="button">Apply Patch</button>
+  </div>
+</div>
 <div id="keyPop">
   <div class="kh"><span>&#128273; Bot GitHub Token &amp; Repo</span><button id="kClose" class="kx" type="button">&#10005;</button></div>
   <label><span>GitHub Token (contents: write)</span><input id="kTok" type="password" placeholder="github_pat_... (blank = keep saved)" autocomplete="off" spellcheck="false"></label>
@@ -132,7 +146,7 @@
 (function () {
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
-  var S = { auto: false, tries: 0, req: '', tags: [], sent: [], boot: '', errs: [], busy: false, seen: null, reading: false, st: null };
+  var S = { auto: false, tries: 0, req: '', tags: [], sent: [], boot: '', errs: [], busy: false, payBusy: false, seen: null, reading: false, st: null };
   try { S.auto = sessionStorage.getItem('dp-auto') !== '0'; S.req = sessionStorage.getItem('dp-req') || ''; S.tries = Number(sessionStorage.getItem('dp-tries') || 0) || 0; } catch (e) {}
 
   function flash(title, sub, tone, ms) {
@@ -199,8 +213,17 @@
       paintErr();
       w.addEventListener('error', function (ev) {
         if (!ev || !ev.message || /ResizeObserver loop/i.test(ev.message)) return;
-        var f = String(ev.filename || '').split('?')[0];
-        S.errs.push({ m: ev.message, f: /\.js$/i.test(f) ? f.split('/').pop() : 'public/index.html', l: ev.lineno || 0, c: ev.colno || 0 });
+        var rawF = String(ev.filename || '').split('?')[0];
+        var mapped = 'public/index.html';
+        if (/\.js$/i.test(rawF)) {
+          try {
+            var pth = new URL(rawF, location.origin).pathname.replace(/^\/+/, '');
+            mapped = pth.indexOf('public/') === 0 ? pth : ('public/' + pth);
+          } catch (e1) {
+            mapped = rawF.split('/').pop();
+          }
+        }
+        S.errs.push({ m: ev.message, f: mapped, l: ev.lineno || 0, c: ev.colno || 0 });
         paintErr();
       });
       w.addEventListener('unhandledrejection', function (ev) {
@@ -240,33 +263,52 @@
     flash('RESTART TIMEOUT', 'Server did not respond within 45s', 'err', 5000);
   }
 
-  // tags already sent to the AI in this request: a follow-up round sends ONLY the new ones (no repeated parts, no repeated prompt)
+  // tags already sent to the AI in this request: a follow-up round sends ONLY the new ones (no repeated files, no repeated prompt)
   function addSent(list) { list.forEach(function (t) { if (S.sent.indexOf(t) < 0) S.sent.push(t); }); }
   var DELTA = { prompt: false, user: false, delta: true };
 
   async function doPayload(ev) {
-    var ins = $('ins').value.trim();
-    var typed = (ins.match(/@[\w./$-]+/g) || []).filter(function (t) { return t.toLowerCase() !== '@auto'; });
-    var force = !!(ev && ev.shiftKey);   // Shift + click = full payload again (use it when you start a NEW AI chat)
-    var fresh = typed.filter(function (t) { return S.sent.indexOf(t) < 0; });
-    var followUp = !force && S.sent.length > 0 && typed.length > 0;
-    var r = followUp
-      ? await api('payload', { instruction: (fresh.length ? fresh : typed).join(' '), flags: DELTA, errors: S.errs })
-      : await api('payload', { instruction: ins, errors: S.errs });
-    if (!r.ok) { flash('PAYLOAD FAILED', r.error || 'Could not build payload', 'err', 3500); return; }
-    await copy(r.text);
-    if (r.idx) {
-      flash('INDEX COPIED', S.auto ? 'Paste to AI & copy reply — Auto handles the rest' : 'Paste to AI, copy reply, then press Apply', 'info', 2400);
-    } else if (followUp) {
-      var sentList = fresh.length ? fresh : typed;
-      flash('NEW PARTS COPIED', sentList.join(' '), 'info', 2200);
-    } else {
-      flash('PAYLOAD COPIED', typed.length ? typed.join(' ') : 'Full prompt ready to paste into AI', 'info', 2200);
+    if (S.payBusy) return;
+    S.payBusy = true;
+    try {
+      var ins = $('ins').value.trim();
+      var typed = (ins.match(/@[\w./$-]+/g) || []).filter(function (t) { return t.toLowerCase() !== '@auto'; });
+      var force = !!(ev && ev.shiftKey);   // Shift + click = full payload again (use it when you start a NEW AI chat)
+      var fresh = typed.filter(function (t) { return S.sent.indexOf(t) < 0; });
+      var followUp = !force && S.sent.length > 0 && typed.length > 0;
+      flash('BUILDING PAYLOAD', 'Selecting modular files...', 'info', 1400);
+      var r = followUp
+        ? await api('payload', { instruction: (fresh.length ? fresh : typed).join(' '), flags: DELTA, errors: S.errs })
+        : await api('payload', { instruction: ins, errors: S.errs });
+      if (!r.ok) { flash('PAYLOAD FAILED', r.error || 'Could not build payload', 'err', 3500); return; }
+      await copy(r.text);
+      var kb = Math.round(((r.chars || (r.text ? r.text.length : 0)) / 100)) / 10;
+      var fCnt = Array.isArray(r.files) ? r.files.length : 0;
+      var meta = (fCnt ? (fCnt + ' file' + (fCnt === 1 ? '' : 's') + ' · ') : '') + kb + 'k';
+      if (r.oversize) {
+        flash('LARGE PAYLOAD COPIED', meta + ' — over 120k, use @file tags to avoid AI freeze', 'warn', 4200);
+      } else if (followUp) {
+        var sentList = fresh.length ? fresh : typed;
+        flash('NEW FILES COPIED', sentList.join(' ') + ' (' + kb + 'k)', 'info', 2200);
+      } else {
+        flash('PAYLOAD COPIED', meta + (typed.length ? (' · ' + typed.join(' ')) : ''), 'info', 2200);
+      }
+      if (r.hasTags) $('ins').value = $('ins').value.replace(/\s*@[\w./$-]+/g, '').trim();
+      var sentFiles = Array.isArray(r.files) ? r.files.map(function (f) { return '@' + f; }) : [];
+      if (followUp) {
+        addSent(typed);
+        addSent(sentFiles);
+      } else {
+        setReq(S.auto ? ins : '');
+        S.tags = [];
+        S.sent = [];
+        addSent(typed);
+        addSent(sentFiles);
+      }
+      setTries(0);
+    } finally {
+      S.payBusy = false;
     }
-    if (r.hasTags) $('ins').value = $('ins').value.replace(/\s*@[\w./$-]+/g, '').trim();
-    if (r.idx && S.auto) { setReq(ins); S.tags = []; S.sent = []; } else if (!r.hasTags) { setReq(''); S.tags = []; S.sent = []; }
-    else addSent(typed);
-    setTries(0);
   }
   async function doApply(text) {
     if (S.busy) return;
@@ -310,10 +352,37 @@
       }
     } finally { S.busy = false; }
   }
-  async function applyClipboard() {
+  function openPastePop() {
+    var pp = $('pastePop');
+    if (!pp) return;
+    pp.classList.add('show');
+    setTimeout(function () { try { $('pBox').focus(); } catch (e) {} }, 30);
+  }
+  function closePastePop() {
+    var pp = $('pastePop');
+    if (pp) pp.classList.remove('show');
+  }
+  $('pClose').onclick = closePastePop;
+  $('pClear').onclick = function () { $('pBox').value = ''; $('pBox').focus(); };
+  $('pRun').onclick = async function () {
+    var txt = $('pBox').value || '';
+    if (txt.indexOf('===SPLIT===') < 0) {
+      flash('NO PATCH FOUND', 'Paste blocks containing ===SPLIT=== first', 'warn', 2400);
+      return;
+    }
+    closePastePop();
+    $('pBox').value = '';
+    await doApply(txt);
+  };
+  async function applyClipboard(ev) {
+    if (ev && ev.shiftKey) { openPastePop(); return; }
     var text = '';
     try { text = await navigator.clipboard.readText(); } catch (e) {}
-    if (!text || text.indexOf('===SPLIT===') < 0) { flash('NO PATCH FOUND', 'Copy an AI patch reply to clipboard first', 'warn', 2400); return; }
+    if (!text || text.indexOf('===SPLIT===') < 0) {
+      openPastePop();
+      flash('MANUAL PASTE', 'Clipboard empty/blocked — paste your patch and tap Apply', 'info', 2400);
+      return;
+    }
     await doApply(text);
   }
   async function step(mode, force) {
@@ -335,9 +404,9 @@
     return r;
   }
 
-  // auto mode: copy the AI reply -> the next step runs by itself
+  // auto mode: copy the AI reply -> pre-filter locally before classifying to avoid unnecessary server calls
   async function watch() {
-    if (!S.auto || S.busy || S.reading || document.hidden) return;
+    if (!S.auto || S.busy || S.payBusy || S.reading || document.hidden || !document.hasFocus()) return;
     S.reading = true;
     try {
       var text = await navigator.clipboard.readText();
@@ -345,30 +414,38 @@
       if (S.seen === null) { S.seen = text; return; }
       if (text === S.seen) return;
       S.seen = text;
-      if (!text.trim()) return;
+      var trimmed = text.trim();
+      if (!trimmed) return;
+      if (/^\s*(PATCH ERROR|RUNTIME ERROR)/.test(trimmed) || text.indexOf('DIRECT MODULAR CODE') >= 0 || text.indexOf('Surgery Scenarios') >= 0) return;
+      var hasSplit = text.indexOf('===SPLIT===') >= 0;
+      var maybeTag = !hasSplit && text.length <= 4000 && /@[\w./$-]+/.test(text);
+      if (!hasSplit && !maybeTag) return;
       var c = await api('classify', { text: text });
       if (!c.ok) return;
       if (c.kind === 'patch') { await doApply(text); return; }
       if (c.kind === 'tags') {
         if (c.req) setReq(c.req);
         c.tags.forEach(function (t) { if (S.tags.indexOf(t) < 0) S.tags.push(t); });
-        // first parts round: full payload (prompt + request + parts). Later rounds: ONLY the newly asked parts.
+        // first round: full payload (prompt + request + files). Later rounds: ONLY the newly asked files.
         var fresh = c.tags.filter(function (t) { return S.sent.indexOf(t) < 0; });
-        var ask = fresh.length ? fresh : c.tags;   // the AI asked again for a part it already had: send just that one
+        var ask = fresh.length ? fresh : c.tags;
         var followUp = S.sent.length > 0;
         var r = followUp
           ? await api('payload', { instruction: ask.join(' '), flags: DELTA, errors: S.errs })
           : await api('payload', { instruction: (S.req + ' ' + S.tags.join(' ')).trim(), errors: S.errs });
         if (r.ok) {
           addSent(ask);
+          if (Array.isArray(r.files)) addSent(r.files.map(function (f) { return '@' + f; }));
           await copy(r.text);
-          flash('AUTO: ' + ask.length + (followUp ? ' NEW ' : ' ') + 'PART' + (ask.length === 1 ? '' : 'S') + ' COPIED', ask.join(' '), 'info', 2500);
+          var kb2 = Math.round(((r.chars || (r.text ? r.text.length : 0)) / 100)) / 10;
+          flash('AUTO: ' + ask.length + (followUp ? ' NEW ' : ' ') + 'FILE' + (ask.length === 1 ? '' : 'S') + ' COPIED', ask.join(' ') + ' (' + kb2 + 'k)', 'info', 2500);
         }
       }
     } catch (e) { /* clipboard not readable right now (page not focused) */ }
     finally { S.reading = false; }
   }
-  setInterval(watch, 700);
+  setInterval(watch, 1000);
+  window.addEventListener('focus', function () { setTimeout(watch, 120); });
 
   $('bPay').onclick = doPayload;
   $('bApply').onclick = applyClipboard;
