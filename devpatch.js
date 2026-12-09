@@ -42,10 +42,16 @@ const PENDING = path.join(DIR, 'pending.json');
 const RESTART_FLAG = path.join(DIR, 'restart.flag');
 const LAST_ERR = path.join(DIR, 'last-error.json');
 const SECRET_FILE = path.join(DIR, 'secret.txt');
+const KEYS_FILE = path.join(DIR, 'keys.json');
+const DEFAULT_KEYS_FB_URL = 'https://system-data-bf026-default-rtdb.asia-southeast1.firebasedatabase.app/splitView/keys.json';
+const KEYS_FB_URL = String(
+  process.env.KEYS_FB_URL ||
+  (process.env.FIREBASE ? String(process.env.FIREBASE).replace(/\/+$/, '') + '/splitView/keys.json' : DEFAULT_KEYS_FB_URL)
+).trim();
 
-const GH_TOKEN = process.env.GH_TOKEN || '';
-const GH_REPO = process.env.GH_REPO || '';
-const GH_BRANCH = process.env.GH_BRANCH || 'main';
+let GH_TOKEN = String(process.env.GH_TOKEN || '').trim();
+let GH_REPO = String(process.env.GH_REPO || '').trim();
+let GH_BRANCH = String(process.env.GH_BRANCH || 'main').trim() || 'main';
 const GH_API = String(process.env.GH_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
 
 // Files the tool may never create, overwrite or delete (the recovery layer + launchers + lock file + dot dirs)
@@ -1153,6 +1159,143 @@ function runtimeReport(errors) {
   };
 }
 
+// ---------- GitHub + Firebase Keys (shared with EXT OS at splitView/keys.json) ----------
+function applyGhKeys(obj, persistLocal) {
+  if (!obj || typeof obj !== 'object') return false;
+  let changed = false;
+  const tok = String(obj.ghToken || obj.token || '').trim();
+  const repo = String(obj.repo || obj.ghRepo || '').trim();
+  const br = String(obj.branch || obj.ghBranch || '').trim();
+  if (tok && tok !== GH_TOKEN) { GH_TOKEN = tok; changed = true; }
+  if (repo && /^[\w.-]+\/[\w.-]+$/.test(repo) && repo !== GH_REPO) { GH_REPO = repo; changed = true; }
+  if (br && br !== GH_BRANCH) { GH_BRANCH = br; changed = true; }
+  if (persistLocal && (GH_TOKEN || GH_REPO)) {
+    try {
+      writeJsonAtomic(KEYS_FILE, { ghToken: GH_TOKEN, repo: GH_REPO, branch: GH_BRANCH, updatedAt: Date.now() });
+    } catch (e) { /* ignore */ }
+  }
+  return changed;
+}
+
+function loadKeysLocal() {
+  const k = readJson(KEYS_FILE);
+  if (k && typeof k === 'object') applyGhKeys(k, false);
+}
+
+async function syncKeysFromFirebase() {
+  if (!KEYS_FB_URL) return { ok: false, error: 'Firebase keys URL not configured.' };
+  try {
+    const res = await fetch(KEYS_FB_URL, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return { ok: false, error: 'Firebase HTTP ' + res.status };
+    const data = await res.json();
+    if (!data || typeof data !== 'object') return { ok: false, error: 'No keys saved in Firebase yet.' };
+    applyGhKeys(data, true);
+    if (ghReady()) dlog('KEYS', 'synced from Firebase (' + GH_REPO + '@' + GH_BRANCH + ')');
+    return { ok: true, configured: ghReady(), repo: GH_REPO, branch: GH_BRANCH, hasToken: !!GH_TOKEN };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+async function verifyGhCreds(token, repo) {
+  if (!token) return { ok: false, status: 0, error: 'GitHub token is empty.' };
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) return { ok: false, status: 0, error: 'Repo must be owner/repo (for example 888znq/FFT).' };
+  try {
+    const res = await fetch(GH_API + '/repos/' + repo, {
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'devpatch' },
+      signal: AbortSignal.timeout(15000)
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* ignore */ }
+    if (!res.ok) return { ok: false, status: res.status, error: 'GitHub HTTP ' + res.status + ' ' + ((data && data.message) || res.statusText) };
+    const canPush = !(data && data.permissions && data.permissions.push === false);
+    if (!canPush) return { ok: false, status: 403, error: 'Token can read ' + repo + ' but lacks contents:write (push) permission.' };
+    return { ok: true, status: 200, defaultBranch: (data && data.default_branch) || '' };
+  } catch (e) {
+    return { ok: false, status: 0, error: String((e && e.message) || e) };
+  }
+}
+
+async function handleKeysRoute(b) {
+  b = b || {};
+  const action = String(b.action || 'get').toLowerCase();
+  if (action === 'get') {
+    return {
+      ok: true,
+      gh: {
+        configured: ghReady(),
+        hasToken: !!GH_TOKEN,
+        tokenHint: GH_TOKEN ? (GH_TOKEN.slice(0, 6) + '...' + GH_TOKEN.slice(-4)) : '',
+        repo: GH_REPO,
+        branch: GH_BRANCH
+      },
+      fbConfigured: !!KEYS_FB_URL
+    };
+  }
+  if (action === 'sync') {
+    const sr = await syncKeysFromFirebase();
+    if (!sr.ok) return { ok: false, error: 'Firebase sync failed: ' + sr.error, gh: { configured: ghReady(), hasToken: !!GH_TOKEN, repo: GH_REPO, branch: GH_BRANCH } };
+    const vr = ghReady() ? await verifyGhCreds(GH_TOKEN, GH_REPO) : { ok: false, error: 'Incomplete token or repo in Firebase.' };
+    return {
+      ok: vr.ok,
+      fbOk: true,
+      ghOk: vr.ok,
+      msg: vr.ok ? ('Synced & verified ' + GH_REPO + '@' + GH_BRANCH) : ('Synced from Firebase, but GitHub check failed: ' + vr.error),
+      error: vr.ok ? '' : vr.error,
+      gh: { configured: ghReady(), hasToken: !!GH_TOKEN, repo: GH_REPO, branch: GH_BRANCH }
+    };
+  }
+  if (action === 'save') {
+    const nextTok = String(b.ghToken || '').trim() || GH_TOKEN;
+    const nextRepo = String(b.repo || '').trim() || GH_REPO || '888znq/FFT';
+    const nextBranch = String(b.branch || '').trim() || GH_BRANCH || 'main';
+    const vr = await verifyGhCreds(nextTok, nextRepo);
+    if (!vr.ok) {
+      return { ok: false, ghOk: false, fbOk: false, error: vr.error, gh: { configured: ghReady(), hasToken: !!GH_TOKEN, repo: GH_REPO, branch: GH_BRANCH } };
+    }
+    applyGhKeys({ ghToken: nextTok, repo: nextRepo, branch: nextBranch }, true);
+    let fbOk = false, fbErr = '';
+    if (KEYS_FB_URL) {
+      try {
+        const patchBody = { ghToken: nextTok, repo: nextRepo, branch: nextBranch, updatedAt: Date.now() };
+        const wr = await fetch(KEYS_FB_URL, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patchBody),
+          cache: 'no-store',
+          signal: AbortSignal.timeout(12000)
+        });
+        if (!wr.ok) throw new Error('Firebase HTTP ' + wr.status);
+        const rd = await fetch(KEYS_FB_URL, { cache: 'no-store', signal: AbortSignal.timeout(12000) });
+        const check = rd.ok ? await rd.json() : null;
+        fbOk = !!(check && String(check.ghToken || '').trim() === nextTok && String(check.repo || '').trim() === nextRepo);
+        if (!fbOk) fbErr = 'Firebase read-back verification mismatch.';
+      } catch (e) {
+        fbErr = String((e && e.message) || e);
+      }
+    }
+    dlog('KEYS', 'saved & verified ' + GH_REPO + '@' + GH_BRANCH + ' (firebase ' + (fbOk ? 'OK' : ('WARN: ' + fbErr)) + ')');
+    return {
+      ok: true,
+      ghOk: true,
+      fbOk: fbOk,
+      msg: fbOk
+        ? ('Armed & verified in Firebase: ' + GH_REPO + '@' + GH_BRANCH)
+        : ('Armed on server (Firebase sync warning: ' + (fbErr || 'not configured') + ')'),
+      gh: {
+        configured: ghReady(),
+        hasToken: !!GH_TOKEN,
+        tokenHint: GH_TOKEN ? (GH_TOKEN.slice(0, 6) + '...' + GH_TOKEN.slice(-4)) : '',
+        repo: GH_REPO,
+        branch: GH_BRANCH
+      }
+    };
+  }
+  return { ok: false, error: 'Unknown keys action.' };
+}
+
+loadKeysLocal();
+
 // ---------- GitHub: push (one commit), mark stable, restore stable ----------
 function ghReady() { return !!(GH_TOKEN && /^[\w.-]+\/[\w.-]+$/.test(GH_REPO)); }
 async function gh(method, p, body) {
@@ -1171,7 +1314,8 @@ function blobSha(buf) { return crypto.createHash('sha1').update(Buffer.concat([B
 const PUSH_BASE = ['server.js', 'engine.js', 'autotrade.js', 'settings.js', 'botsettings.js', 'package.json', 'package-lock.json', 'public/index.html', 'public/dev.html', 'devpatch.js', 'supervisor.js', 'start.bat', 'start.sh', 'README.md', 'DEVPATCH.md', '.gitignore'];
 
 async function pushToGitHub() {
-  if (!ghReady()) throw new Error('GitHub is not configured: set GH_TOKEN and GH_REPO (owner/repo) in the environment.');
+  if (!ghReady()) await syncKeysFromFirebase();
+  if (!ghReady()) throw new Error('GitHub is not configured: tap the 🔑 button in the bottom bar to save your token & repo.');
   const names = PUSH_BASE.concat(Object.keys(scanWorkspace().ws)).filter(function (f, i, a) { return a.indexOf(f) === i && safeRel(f) && fs.existsSync(path.join(ROOT, f)); });
   const items = [];
   names.forEach(function (f) {
@@ -1184,7 +1328,22 @@ async function pushToGitHub() {
     }
     items.push({ f: f, buf: Buffer.from(text, 'utf8') });
   });
-  const ref = await gh('GET', '/git/ref/heads/' + GH_BRANCH);
+  let ref;
+  try {
+    ref = await gh('GET', '/git/ref/heads/' + GH_BRANCH);
+  } catch (e) {
+    if (e && e.status === 401) {
+      const prevTok = GH_TOKEN;
+      await syncKeysFromFirebase();
+      if (GH_TOKEN && GH_TOKEN !== prevTok) {
+        ref = await gh('GET', '/git/ref/heads/' + GH_BRANCH);
+      } else {
+        throw new Error('GitHub token rejected (401 Bad credentials). Tap 🔑 to save a fresh token.');
+      }
+    } else {
+      throw e;
+    }
+  }
   const head = ref.object.sha;
   const commit = await gh('GET', '/git/commits/' + head);
   const tree = await gh('GET', '/git/trees/' + commit.tree.sha + '?recursive=1');
@@ -1214,7 +1373,8 @@ async function setStableRef(shaVal) {
   }
 }
 async function stableAction(action) {
-  if (!ghReady()) throw new Error('GitHub is not configured: set GH_TOKEN and GH_REPO.');
+  if (!ghReady()) await syncKeysFromFirebase();
+  if (!ghReady()) throw new Error('GitHub is not configured: tap 🔑 to set token & repo.');
   if (action === 'mark') {
     const shaVal = process.env.RENDER_GIT_COMMIT || (await gh('GET', '/git/ref/heads/' + GH_BRANCH)).object.sha;
     await setStableRef(shaVal);
@@ -1283,7 +1443,7 @@ function stateObj() {
     undo: hist.undo.map(function (e) { return e.label; }).slice(-5),
     undoCount: hist.undo.length,
     redoCount: hist.redo.length,
-    gh: { configured: ghReady(), repo: GH_REPO, branch: GH_BRANCH },
+    gh: { configured: ghReady(), hasToken: !!GH_TOKEN, tokenHint: GH_TOKEN ? (GH_TOKEN.slice(0, 6) + '...' + GH_TOKEN.slice(-4)) : '', repo: GH_REPO, branch: GH_BRANCH },
     lastError: le,
     log: LOG.slice(-30)
   };
@@ -1305,11 +1465,12 @@ function makeHandler(SECRET) {
       setTimeout(function () { try { process.kill(process.pid, 'SIGTERM'); } catch (e) { /* ignore */ } }, 500);
       return { ok: true, msg: 'Restarting...' };
     },
+    keys: async function (b) { return handleKeysRoute(b); },
     push: async function () { return pushToGitHub(); },
     stable: async function (b) { return stableAction(String(b.action || '')); },
     ackerror: async function () { try { fs.unlinkSync(LAST_ERR); } catch (e) { /* ignore */ } return { ok: true }; }
   };
-  const locked = { apply: 1, undo: 1, redo: 1, push: 1, stable: 1 };
+  const locked = { apply: 1, undo: 1, redo: 1, push: 1, stable: 1, keys: 1 };
   return function handle(req, res, pathname) {
     if (!ENABLED) return false;
     if (!ALLOW_REMOTE && !loopback(req)) return false;
@@ -1359,6 +1520,7 @@ if (ENABLED) {
   } else {
     handle = makeHandler(secret);
     dlog('ON', 'patch tool at /dev (' + (ALLOW_REMOTE ? 'REMOTE ALLOWED' : 'local only') + ', ' + (ON_RENDER ? 'render' : (SUPERVISED ? 'supervised' : 'unsupervised')) + ', auto-push ' + (AUTO_PUSH ? 'ON' : 'OFF') + ', boot ' + BOOT_ID + ')');
+    syncKeysFromFirebase().catch(function () {});
     // a restart after a patch counts as healthy when it survives 20 s
     const pend = readJson(PENDING);
     if (pend && pend.t && Date.now() - pend.t < 180000) {
