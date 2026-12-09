@@ -47,8 +47,8 @@ setInterval(yi, 700);
 (function () {
 var _ucSig = "", _ucErrKey = null, _ucErrTimer = null, _ucHold = null, _ucDrag = null, _ucSuppressClickUntil = 0;
 var _ucOrderKey = "wsUnifiedBarOrderV3";
-var _ucDefaultOrder = ["minC", "maxC", "scanInt", "ssMin", "r0Only", "auto", "pairs", "amt", "maxLoss", "minDur", "sigAge", "day", "bal", "log", "popup"];
-var _ucAllowed = { minC: 1, maxC: 1, scanInt: 1, ssMin: 1, r0Only: 1, auto: 1, pairs: 1, amt: 1, maxLoss: 1, minDur: 1, sigAge: 1, day: 1, bal: 1, log: 1, popup: 1 };
+var _ucDefaultOrder = ["minC", "maxC", "scanInt", "ssMin", "r0Only", "auto", "pairs", "amt", "maxLoss", "minDur", "sigAge", "day", "bal", "log"];
+var _ucAllowed = { minC: 1, maxC: 1, scanInt: 1, ssMin: 1, r0Only: 1, auto: 1, pairs: 1, amt: 1, maxLoss: 1, minDur: 1, sigAge: 1, day: 1, bal: 1, log: 1 };
 var _ucSessFallback = [
 { value: 10, label: "10m" }, { value: 15, label: "15m" }, { value: 20, label: "20m" },
 { value: 30, label: "30m" }, { value: 60, label: "1h" }, { value: 120, label: "2h" },
@@ -67,42 +67,6 @@ return _ucDefaultOrder.slice();
 }
 var _ucOrder = _ucLoadOrder();
 function _ucSaveOrder() { try { localStorage.setItem(_ucOrderKey, JSON.stringify(_ucOrder)); } catch (e) {} }
-var _ucPopEl = null, _ucPopShow = false;
-function _ucPopSearch(root) {
-var els = root.querySelectorAll("*");
-for (var i = 0; i < els.length; i++) {
-var el = els[i];
-if (el.shadowRoot) { var inner = _ucPopSearch(el.shadowRoot); if (inner) return inner; }
-if (String(el.textContent || "").trim() !== "Direct" || !/^(BUTTON|A|DIV|SPAN)$/.test(el.tagName)) continue;
-var n = el;
-while (n && n.tagName !== "BODY" && n.tagName !== "HTML") {
-var pos = n.ownerDocument.defaultView.getComputedStyle(n).position;
-if (pos === "fixed" || pos === "absolute") {
-if (n.id === "main-container" || n.id === "app" || n.querySelector("canvas,iframe")) break;
-return n;
-}
-n = n.parentNode && n.parentNode.host ? n.parentNode.host : n.parentNode;
-if (n && n.nodeType !== 1) break;
-}
-}
-return null;
-}
-function _ucPopFind() {
-if (_ucPopEl && _ucPopEl.isConnected) return _ucPopEl;
-_ucPopEl = null;
-try { _ucPopEl = _ucPopSearch(document); } catch (e) {}
-try { if (!_ucPopEl && window.parent !== window) _ucPopEl = _ucPopSearch(window.parent.document); } catch (e) {}
-return _ucPopEl;
-}
-function _ucPopApply() {
-var el = _ucPopFind();
-if (!el) return false;
-if (!_ucPopShow) el.style.setProperty("display", "none", "important");
-else if (el.style.display === "none") el.style.removeProperty("display");
-if (_ucPopShow) el.style.setProperty("bottom", "42px", "important");
-return true;
-}
-setInterval(_ucPopApply, 500);
 function _ucStake() {
 var s = srvState.settings && srvState.settings.stake;
 if (s !== undefined && s !== null && isFinite(+s)) return +s;
@@ -282,11 +246,10 @@ minDur: '<button type="button" class="ucBtn' + (_ucErrKey === "minDuration" ? " 
 sigAge: '<button type="button" class="ucBtn' + (_ucErrKey === "signalMaxAge" ? " ucErr" : "") + '" data-uc-id="sigAge" data-uc-key="signalMaxAge" title="Click: Edit Signal Max Age (seconds) | Hold: Move">A' + sigAge + 's</button>',
 day: '<button type="button" class="ucBtn ucDay" data-uc-id="day" data-uc-act="day" style="color:' + dayColor + '" title="Click: Full Day Breakdown | Hold: Move">' + dayTxt + '</button>',
 bal: '<button type="button" class="ucBtn" data-uc-id="bal" data-uc-act="bal" title="Click: Deriv Balance | Hold: Move">' + _esc(bl) + '</button>',
-log: '<button type="button" id="logBtn" class="ucBtn ' + logInfo.cls + '" data-uc-id="log" data-uc-act="log" title="' + _esc(logInfo.title) + '">' + _esc(logInfo.txt) + '</button>',
-popup: '<button type="button" class="ucBtn' + (_ucPopShow ? " on" : "") + (_ucErrKey === "popup" ? " ucErr" : "") + '" data-uc-id="popup" data-uc-act="popup" title="Click: Show / Hide Key Popup | Hold: Move">\uD83D\uDD11</button>'
+log: '<button type="button" id="logBtn" class="ucBtn ' + logInfo.cls + '" data-uc-id="log" data-uc-act="log" title="' + _esc(logInfo.title) + '">' + _esc(logInfo.txt) + '</button>'
 };
 var ordered = _ucOrderedIds();
-var structSig = ordered.join(",") + "|" + minC + "|" + maxC + "|" + scanInt + "|" + ssMin + "|" + (r0On ? 1 : 0) + "|" + (_ucErrKey || "") + "|" + bl + "|" + amtV + "|" + dayTxt + "|" + (autoOn ? 1 : 0) + "|" + maxLoss + "|" + minDur + "|" + sigAge + "|" + pairsArr.join(",") + "|" + (_ucPopShow ? 1 : 0);
+var structSig = ordered.join(",") + "|" + minC + "|" + maxC + "|" + scanInt + "|" + ssMin + "|" + (r0On ? 1 : 0) + "|" + (_ucErrKey || "") + "|" + bl + "|" + amtV + "|" + dayTxt + "|" + (autoOn ? 1 : 0) + "|" + maxLoss + "|" + minDur + "|" + sigAge + "|" + pairsArr.join(",");
 if (structSig !== _ucSig) {
 _ucSig = structSig;
 pillEl.innerHTML = ordered.map(function (id) { return itemMap[id]; }).join("");
@@ -373,10 +336,6 @@ return;
 if (act === "bal") { if (window._atBalClick) window._atBalClick(); return; }
 if (act === "day") { if (window._atDayToggle) window._atDayToggle(); return; }
 if (act === "pairs") { _ucPairsToggle(); return; }
-if (act === "popup") {
-if (!_ucPopFind()) { _ucFlashErr("popup"); return; }
-_ucPopShow = !_ucPopShow; _ucPopApply(); _ucSig = ""; _ucRender(); return;
-}
 if (act === "log") { _ls.nextAt = 0; _lsTick(); }
 });
 }
