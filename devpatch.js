@@ -113,11 +113,11 @@ const SUPER_PROMPT = [
 function sha(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
 
 // =====================================================================================================
-// The patch engine: block parser, find-and-replace matcher, parts ("lite mode"), labels.
+// The patch engine: block parser, find-and-replace matcher, direct modular file selector, labels.
 // Pure functions over devWorkspace ({ 'path': 'text with \n line ends' }). No DOM, no network.
 // =====================================================================================================
-const MAX_DIRECT_CHARS = 125000; // max total chars of auto-selected modular files in one payload
-const MAX_DIRECT_FILES = 8;      // max auto-selected modular files (explicitly requested files always included)
+const MAX_DIRECT_CHARS = 85000;  // max total chars of auto-selected modular files in one payload (safe for AI editors & EXT OS)
+const MAX_DIRECT_FILES = 4;      // max auto-selected modular files (explicitly requested files always included)
 
 function normNL(s) { return String(s == null ? '' : s).replace(/\r\n?/g, '\n'); }
 function trimBlankEdges(s) { return s.replace(/^(?:[ \t]*\n)+/, '').replace(/(?:\n[ \t]*)+$/, ''); }
@@ -377,7 +377,18 @@ function selectFilesForPrompt(instruction, ws, flags) {
   const allFiles = sortFiles(Object.keys(ws || {}));
   if (!allFiles.length) return [];
   const text = String(instruction || '').trim();
-  if (!text) return allFiles;
+  if (!text) {
+    const coreEmpty = ['server.js', 'src/http-routes.js', 'public/index.html', 'public/js/state.js'];
+    const basePicked = [];
+    let baseChars = 0;
+    coreEmpty.forEach(function (f) {
+      if (f in ws && baseChars + ws[f].length <= MAX_DIRECT_CHARS) {
+        basePicked.push(f);
+        baseChars += ws[f].length;
+      }
+    });
+    return basePicked.length ? sortFiles(basePicked) : allFiles.slice(0, MAX_DIRECT_FILES);
+  }
 
   const tags = fileTags(text);
   if (tags.some(function (t) { const lo = t.toLowerCase(); return lo === 'all' || lo === 'auto'; })) {
@@ -461,18 +472,18 @@ function selectFilesForPrompt(instruction, ws, flags) {
     const a = pair[0], b = pair[1];
     if (!(a in ws) || !(b in ws)) return;
     const hasA = picked.indexOf(a) >= 0, hasB = picked.indexOf(b) >= 0;
-    if (hasA && !hasB && totalChars + ws[b].length <= MAX_DIRECT_CHARS + 35000) {
+    if (hasA && !hasB && totalChars + ws[b].length <= MAX_DIRECT_CHARS + 20000) {
       picked.push(b); totalChars += ws[b].length;
-    } else if (hasB && !hasA && totalChars + ws[a].length <= MAX_DIRECT_CHARS + 35000) {
+    } else if (hasB && !hasA && totalChars + ws[a].length <= MAX_DIRECT_CHARS + 20000) {
       picked.push(a); totalChars += ws[a].length;
     }
   });
 
   // 6. Fallback if prompt had no recognizable keywords: attach core modular files directly (never INDEX MODE)
   if (!picked.length) {
-    const core = ['server.js', 'src/http-routes.js', 'public/index.html', 'public/css/app.css', 'public/js/state.js', 'public/js/tables-broker.js', 'public/js/chart.js'];
+    const core = ['server.js', 'src/http-routes.js', 'public/index.html', 'public/js/state.js', 'public/css/app.css'];
     core.forEach(function (f) {
-      if (f in ws && picked.indexOf(f) < 0 && totalChars + ws[f].length <= MAX_DIRECT_CHARS) {
+      if (f in ws && picked.length < MAX_DIRECT_FILES && picked.indexOf(f) < 0 && totalChars + ws[f].length <= MAX_DIRECT_CHARS) {
         picked.push(f); totalChars += ws[f].length;
       }
     });
@@ -776,9 +787,9 @@ function parityProblem(before, after, changed) {
   const hits = parityMatches(diffTxt);
   if (!hits.length) return '';
   if (frontFiles.length) {
-    return '\ud83d\uded1 PARITY GUARD: Frontend-only patch blocked (' + sideFiles.join(', ') + ' modified shared signal/lock/state logic: ' + hits.join(', ') + ') with no matching backend change in scanner.js, trader.js, settings.js, or server.js.\n\nThe patch was NOT applied and NOTHING WAS CHANGED. Patch BOTH backend and frontend together in ONE patch set so both ends stay in strict parity (or set DEV_SKIP_PARITY=1 to bypass).';
+    return '\ud83d\uded1 PARITY GUARD: Frontend-only patch blocked (' + sideFiles.join(', ') + ' modified shared signal/lock/state logic: ' + hits.join(', ') + ') with no matching backend change in engine.js, autotrade.js, settings.js, server.js, or src/*.js.\n\nThe patch was NOT applied and NOTHING WAS CHANGED. Patch BOTH backend and frontend together in ONE patch set so both ends stay in strict parity (or set DEV_SKIP_PARITY=1 to bypass).';
   }
-  return '\ud83d\uded1 PARITY GUARD: Backend-only patch blocked (' + sideFiles.join(', ') + ' modified shared signal/lock/state logic: ' + hits.join(', ') + ') with no matching frontend change in public/index.html.\n\nThe patch was NOT applied and NOTHING WAS CHANGED. Patch BOTH backend and frontend together in ONE patch set so both ends stay in strict parity (or set DEV_SKIP_PARITY=1 to bypass).';
+  return '\ud83d\uded1 PARITY GUARD: Backend-only patch blocked (' + sideFiles.join(', ') + ' modified shared signal/lock/state logic: ' + hits.join(', ') + ') with no matching frontend change in public/index.html or public/js/*.js.\n\nThe patch was NOT applied and NOTHING WAS CHANGED. Patch BOTH backend and frontend together in ONE patch set so both ends stay in strict parity (or set DEV_SKIP_PARITY=1 to bypass).';
 }
 
 // ---------- boot canary: start the patched server for a few seconds, with network + trader OFF ----------
@@ -1128,7 +1139,8 @@ function makePayload(instruction, flags, errors) {
     }
   }
   if (!outParts.length) return { ok: false, error: 'Nothing to copy.' };
-  return { ok: true, text: outParts.join('\n\n'), idx: false, big: false, hasTags: hasTags, files: selected };
+  const payloadText = outParts.join('\n\n');
+  return { ok: true, text: payloadText, chars: payloadText.length, oversize: payloadText.length > 120000, idx: false, big: false, hasTags: hasTags, files: selected };
 }
 function classify(text) {
   text = String(text || '');
@@ -1149,8 +1161,15 @@ function runtimeReport(errors) {
   const txt = CLIENT_ERRS.map(function (e) { return devFmtErr(e); }).join('\n');
   let extra = '';
   const e1 = CLIENT_ERRS[0];
-  if (e1 && e1.f && devWorkspace[e1.f] != null) {
-    extra = '==== FILE: ' + e1.f + ' ====\n' + devWorkspace[e1.f];
+  if (e1 && e1.f) {
+    let hitFile = devWorkspace[e1.f] != null ? e1.f : '';
+    if (!hitFile) {
+      const resolved = resolveTagToFiles(e1.f, Object.keys(devWorkspace));
+      if (resolved.length === 1) hitFile = resolved[0];
+    }
+    if (hitFile && devWorkspace[hitFile] != null) {
+      extra = '==== FILE: ' + hitFile + ' ====\n' + devWorkspace[hitFile];
+    }
   }
   return {
     ok: true,
